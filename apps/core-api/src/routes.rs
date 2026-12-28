@@ -1,0 +1,53 @@
+use axum::{
+    Json, Router,
+    http::{HeaderValue, Method, header},
+    routing::get,
+};
+
+use tower_http::{cors::CorsLayer, trace::TraceLayer};
+
+use utoipa::OpenApi;
+
+use crate::{
+    handlers::{health, products},
+    openapi::ApiDoc,
+    state::AppState,
+};
+
+async fn openapi_json() -> Json<utoipa::openapi::OpenApi> {
+    Json(ApiDoc::openapi())
+}
+
+pub fn create_router(
+    state: AppState,
+    allowed_origin: &str,
+) -> Result<Router, Box<dyn std::error::Error + Send + Sync>> {
+    let origin: HeaderValue = allowed_origin.parse()?;
+
+    let cors = CorsLayer::new()
+        .allow_origin(origin)
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::AUTHORIZATION,
+            header::HeaderName::from_static("idempotency-key"),
+        ]);
+
+    let app = Router::new()
+        .route("/health", get(health::health))
+        .route("/ready", get(health::ready))
+        .route("/api/v1/products", get(products::list_products))
+        .route("/api/v1/products/{product_id}", get(products::get_product))
+        .route("/api-docs/openapi.json", get(openapi_json))
+        .with_state(state)
+        .layer(cors)
+        .layer(TraceLayer::new_for_http());
+
+    Ok(app)
+}

@@ -1,0 +1,28 @@
+services:
+  postgres:
+    image: postgres:18.7-trixie
+    container_name: setara-postgres
+    restart: unless-stopped
+
+    env_file:
+      - ../../.env
+
+    ports:
+      - "127.0.0.1:5432:5432"
+
+    volumes:
+      - setara_postgres_data:/var/lib/postgresql
+
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+    shm_size: 128mb
+
+volumes:
+  setara_postgres_data:
+    name: setara_postgres_data
