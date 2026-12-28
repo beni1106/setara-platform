@@ -75,7 +75,6 @@ pub enum ApprovalDecision {
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
-
 pub struct CreateApprovalRequest {
     #[allow(dead_code)] // Used by upcoming order endpoint.
     pub order_version_id: Uuid,
