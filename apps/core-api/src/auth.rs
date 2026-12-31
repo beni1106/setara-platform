@@ -15,6 +15,8 @@ pub enum Role {
     Customer,
     /// Kasir. Di database masih bernama `barista`.
     Cashier,
+    /// AI Agent. Bertindak atas nama customer di session, tanpa hak approval.
+    Agent,
 }
 
 impl Role {
@@ -22,6 +24,7 @@ impl Role {
         match self {
             Self::Customer => "customer",
             Self::Cashier => "barista",
+            Self::Agent => "ai_agent",
         }
     }
 }
@@ -30,6 +33,45 @@ impl Role {
 pub struct Actor {
     pub id: Uuid,
     pub role: Role,
+}
+
+/// Kondisi session dari data yang diakses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionScope {
+    /// Order tanpa session.
+    None,
+    Open,
+    Closed,
+}
+
+impl SessionScope {
+    pub fn from_db(status: Option<&str>) -> Self {
+        match status {
+            None => Self::None,
+            Some("open") => Self::Open,
+            Some(_) => Self::Closed,
+        }
+    }
+}
+
+impl Actor {
+    /// Customer: miliknya sendiri. Kasir: yang ditugaskan kepadanya, atau yang belum punya
+    /// kasir selama session-nya tidak tertutup. Agent: hanya di session terbuka.
+    pub fn can_access(
+        self,
+        customer_id: Uuid,
+        cashier_id: Option<Uuid>,
+        session: SessionScope,
+    ) -> bool {
+        match self.role {
+            Role::Customer => self.id == customer_id,
+            Role::Cashier => match cashier_id {
+                Some(id) => id == self.id,
+                None => session != SessionScope::Closed,
+            },
+            Role::Agent => session == SessionScope::Open,
+        }
+    }
 }
 
 impl FromRequestParts<AppState> for Actor {
@@ -61,6 +103,7 @@ impl FromRequestParts<AppState> for Actor {
         let role = match role.as_str() {
             "customer" => Role::Customer,
             "barista" => Role::Cashier,
+            "ai_agent" => Role::Agent,
             _ => return Err(ApiError::Forbidden),
         };
 

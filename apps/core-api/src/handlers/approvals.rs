@@ -7,9 +7,12 @@ use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::orders::authorize;
+use super::{
+    orders::{LockedOrder, authorize, lock_order},
+    sessions::assign_cashier,
+};
 use crate::{
-    auth::{Actor, Role},
+    auth::{Actor, Role, SessionScope},
     dto::order::{
         ApprovalDecision, CreateApprovalData, CreateApprovalRequest, CreateApprovalResponse,
         OrderStatus, TicketData, TicketResponse, TicketStatus,
@@ -20,22 +23,23 @@ use crate::{
 };
 
 /// Menyimpan keputusan satu pihak dan mengembalikan status order setelahnya.
-/// Baris order harus sudah dikunci oleh pemanggil.
+/// Order harus sudah dikunci oleh pemanggil.
 async fn record_decision(
     conn: &mut PgConnection,
+    order: &LockedOrder,
     order_id: Uuid,
     version_id: Uuid,
     actor: Actor,
     decision: ApprovalDecision,
 ) -> Result<OrderStatus, ApiError> {
-    // Kasir yang memberi keputusan menjadi kasir order ini.
-    if actor.role == Role::Cashier {
-        sqlx::query("UPDATE orders SET barista_id = $2, updated_at = NOW() WHERE id = $1")
-            .bind(order_id)
-            .bind(actor.id)
-            .execute(&mut *conn)
-            .await?;
-    }
+    assign_cashier(
+        conn,
+        actor,
+        order.cashier_id,
+        order.session_id,
+        Some(order_id),
+    )
+    .await?;
 
     sqlx::query(
         "INSERT INTO order_approvals
@@ -160,6 +164,11 @@ pub async fn create_approval(
     headers: HeaderMap,
     body: Result<Json<CreateApprovalRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
+    // Persetujuan hanya boleh datang dari manusia.
+    if actor.role == Role::Agent {
+        return Err(ApiError::Forbidden);
+    }
+
     let key = idempotency::key_from(&headers)?;
     let Json(request) = body.map_err(|_| ApiError::BadRequest("Invalid JSON request body"))?;
     let operation = format!("order.approve:{order_id}");
@@ -172,29 +181,19 @@ pub async fn create_approval(
     let mut tx = state.db.begin().await?;
 
     // Lock yang sama dengan revisi: approval dan revisi tidak bisa saling menyalip.
-    let (customer_id, cashier_id, status, current_version_id): (
-        Uuid,
-        Option<Uuid>,
-        String,
-        Option<Uuid>,
-    ) = sqlx::query_as(
-        "SELECT customer_id, barista_id, status, current_version_id
-         FROM orders WHERE id = $1 FOR NO KEY UPDATE",
-    )
-    .bind(order_id)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or(ApiError::OrderNotFound)?;
-
-    authorize(actor, customer_id, cashier_id)?;
+    let order = lock_order(&mut tx, actor, order_id).await?;
 
     // Dicek sebelum status agar retry tetap mendapat respons semula.
     if let Some(previous) = claim.begin(&mut tx, &request).await? {
         return Ok((StatusCode::CREATED, Json(previous)));
     }
 
+    if order.session_closed {
+        return Err(ApiError::SessionClosed);
+    }
+
     let version_id = request.order_version_id;
-    if current_version_id != Some(version_id) {
+    if order.current_version_id != Some(version_id) {
         return Err(ApiError::VersionConflict);
     }
 
@@ -207,13 +206,21 @@ pub async fn create_approval(
     .fetch_optional(&mut *tx)
     .await?;
 
-    let status = OrderStatus::from_db(&status)?;
+    let status = OrderStatus::from_db(&order.status)?;
     let order_status = match recorded {
         // Keputusan yang sama dikirim ulang dengan key lain: tidak ada yang berubah.
         Some(previous) if previous == request.decision.as_db() => status,
         Some(_) => return Err(ApiError::ApprovalAlreadyRecorded),
         None if matches!(status, OrderStatus::PendingApproval) => {
-            record_decision(&mut tx, order_id, version_id, actor, request.decision).await?
+            record_decision(
+                &mut tx,
+                &order,
+                order_id,
+                version_id,
+                actor,
+                request.decision,
+            )
+            .await?
         }
         None => return Err(ApiError::OrderNotApprovable),
     };
@@ -228,7 +235,9 @@ pub async fn create_approval(
     })
     .map_err(ApiError::internal)?;
 
-    claim.complete(&mut tx, order_id, &response).await?;
+    claim
+        .complete(&mut tx, order_id, StatusCode::CREATED, &response)
+        .await?;
     tx.commit().await?;
 
     Ok((StatusCode::CREATED, Json(response)))
@@ -251,14 +260,20 @@ pub async fn get_ticket(
     actor: Actor,
     Path(order_id): Path<Uuid>,
 ) -> Result<Json<TicketResponse>, ApiError> {
-    let (customer_id, cashier_id): (Uuid, Option<Uuid>) =
-        sqlx::query_as("SELECT customer_id, barista_id FROM orders WHERE id = $1")
-            .bind(order_id)
-            .fetch_optional(&state.db)
-            .await?
-            .ok_or(ApiError::OrderNotFound)?;
+    type Access = (Uuid, Option<Uuid>, Option<String>);
 
-    authorize(actor, customer_id, cashier_id)?;
+    let (customer_id, cashier_id, session_status): Access = sqlx::query_as(
+        "SELECT o.customer_id, o.barista_id, s.status
+         FROM orders o LEFT JOIN sessions s ON s.id = o.session_id
+         WHERE o.id = $1",
+    )
+    .bind(order_id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or(ApiError::OrderNotFound)?;
+
+    let scope = SessionScope::from_db(session_status.as_deref());
+    authorize(actor, customer_id, cashier_id, scope)?;
 
     let (ticket_number, order_version_id, status, issued_at): (String, Uuid, String, String) =
         sqlx::query_as(

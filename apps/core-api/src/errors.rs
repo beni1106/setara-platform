@@ -31,6 +31,9 @@ pub enum ApiError {
     ApprovalAlreadyRecorded,
     OrderNotApprovable,
     TicketNotFound,
+    SessionNotFound,
+    SessionClosed,
+    SessionHasOrder,
 }
 
 impl ApiError {
@@ -139,6 +142,24 @@ impl IntoResponse for ApiError {
                 StatusCode::NOT_FOUND,
                 "TICKET_NOT_FOUND",
                 "Ticket has not been issued",
+            ),
+
+            Self::SessionNotFound => (
+                StatusCode::NOT_FOUND,
+                "SESSION_NOT_FOUND",
+                "Session was not found",
+            ),
+
+            Self::SessionClosed => (
+                StatusCode::CONFLICT,
+                "SESSION_CLOSED",
+                "Session is already closed",
+            ),
+
+            Self::SessionHasOrder => (
+                StatusCode::CONFLICT,
+                "SESSION_HAS_ORDER",
+                "Session already has an order",
             ),
         };
 

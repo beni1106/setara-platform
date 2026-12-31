@@ -49,6 +49,10 @@ pub struct CreateOrderItemRequest {
 #[serde(deny_unknown_fields)]
 pub struct CreateOrderRequest {
     pub items: Vec<CreateOrderItemRequest>,
+
+    /// Wajib untuk AI Agent, opsional untuk customer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<Uuid>,
 }
 
 // ==========================================
