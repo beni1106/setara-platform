@@ -1182,3 +1182,34 @@ async fn full_session_flow_issues_ticket(pool: PgPool) {
     assert_eq!(body["data"]["order"]["total_amount_idr"], 50000);
     assert_eq!(body["data"]["messages"].as_array().unwrap().len(), 3);
 }
+
+#[sqlx::test]
+async fn closed_session_without_cashier_is_private_to_customer(pool: PgPool) {
+    let app = app(&pool).await;
+    let (session, id) = new_session(&app, "s").await;
+    let (order, _) = session_order(&app, &id, "agent").await;
+    let (loose, _) = new_order(&app).await;
+
+    // Selama terbuka, session tanpa kasir dan ordernya bisa dibaca kasir.
+    assert_eq!(get(&app, &session, "barista").await.0, StatusCode::OK);
+    assert_eq!(get(&app, &order, "barista").await.0, StatusCode::OK);
+
+    let close = format!("{session}/close");
+    let (status, body) = post(&app, &close, "customer", "c", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["cashier_assigned"], false);
+
+    let response = get(&app, &session, "barista").await;
+    assert_error(&response, StatusCode::NOT_FOUND, "SESSION_NOT_FOUND");
+    let response = get(&app, &order, "barista").await;
+    assert_error(&response, StatusCode::NOT_FOUND, "ORDER_NOT_FOUND");
+    let response = ticket(&app, &order, "barista").await;
+    assert_error(&response, StatusCode::NOT_FOUND, "ORDER_NOT_FOUND");
+
+    // Customer pemiliknya tetap bisa membaca. Order tanpa session tidak terpengaruh.
+    assert_eq!(get(&app, &session, "customer").await.0, StatusCode::OK);
+    assert_eq!(get(&app, &order, "customer").await.0, StatusCode::OK);
+    let response = ticket(&app, &order, "customer").await;
+    assert_error(&response, StatusCode::NOT_FOUND, "TICKET_NOT_FOUND");
+    assert_eq!(get(&app, &loose, "barista").await.0, StatusCode::OK);
+}

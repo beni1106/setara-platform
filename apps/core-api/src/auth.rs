@@ -35,19 +35,41 @@ pub struct Actor {
     pub role: Role,
 }
 
+/// Kondisi session dari data yang diakses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionScope {
+    /// Order tanpa session.
+    None,
+    Open,
+    Closed,
+}
+
+impl SessionScope {
+    pub fn from_db(status: Option<&str>) -> Self {
+        match status {
+            None => Self::None,
+            Some("open") => Self::Open,
+            Some(_) => Self::Closed,
+        }
+    }
+}
+
 impl Actor {
-    /// Customer: miliknya sendiri. Kasir: yang belum punya kasir atau ditugaskan kepadanya.
-    /// Agent: ditentukan pemanggil berdasarkan session.
+    /// Customer: miliknya sendiri. Kasir: yang ditugaskan kepadanya, atau yang belum punya
+    /// kasir selama session-nya tidak tertutup. Agent: hanya di session terbuka.
     pub fn can_access(
         self,
         customer_id: Uuid,
         cashier_id: Option<Uuid>,
-        agent_access: bool,
+        session: SessionScope,
     ) -> bool {
         match self.role {
             Role::Customer => self.id == customer_id,
-            Role::Cashier => cashier_id.is_none_or(|id| id == self.id),
-            Role::Agent => agent_access,
+            Role::Cashier => match cashier_id {
+                Some(id) => id == self.id,
+                None => session != SessionScope::Closed,
+            },
+            Role::Agent => session == SessionScope::Open,
         }
     }
 }

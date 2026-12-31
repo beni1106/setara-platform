@@ -14,7 +14,7 @@ use sqlx::{FromRow, PgConnection};
 use uuid::Uuid;
 
 use crate::{
-    auth::{Actor, Role},
+    auth::{Actor, Role, SessionScope},
     dto::{
         order::OrderStatus,
         session::{
@@ -290,8 +290,8 @@ pub async fn get_session(
         .await?
         .ok_or(ApiError::SessionNotFound)?;
 
-    let agent_access = session.status == "open";
-    if !actor.can_access(session.customer_id, session.barista_id, agent_access) {
+    let scope = SessionScope::from_db(Some(&session.status));
+    if !actor.can_access(session.customer_id, session.barista_id, scope) {
         return Err(ApiError::SessionNotFound);
     }
 
@@ -395,7 +395,8 @@ pub async fn create_message(
     let mut tx = state.db.begin().await?;
 
     let session = lock_session(&mut tx, session_id).await?;
-    if !actor.can_access(session.customer_id, session.cashier_id, true) {
+    // Session tertutup ditolak di bawah dengan SESSION_CLOSED.
+    if !actor.can_access(session.customer_id, session.cashier_id, SessionScope::Open) {
         return Err(ApiError::SessionNotFound);
     }
 
@@ -493,7 +494,8 @@ pub async fn close_session(
     let mut tx = state.db.begin().await?;
 
     let session = lock_session(&mut tx, session_id).await?;
-    if !actor.can_access(session.customer_id, session.cashier_id, false) {
+    // Session tertutup ditolak di bawah dengan SESSION_CLOSED.
+    if !actor.can_access(session.customer_id, session.cashier_id, SessionScope::Open) {
         return Err(ApiError::SessionNotFound);
     }
 

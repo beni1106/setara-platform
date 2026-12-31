@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use super::sessions::{assign_cashier, lock_session};
 use crate::{
-    auth::{Actor, Role},
+    auth::{Actor, Role, SessionScope},
     dto::order::{
         CreateOrderData, CreateOrderRequest, CreateOrderResponse, OrderData, OrderItemData,
         OrderResponse, OrderStatus, ReviseOrderRequest,
@@ -209,10 +209,10 @@ pub(super) fn authorize(
     actor: Actor,
     customer_id: Uuid,
     cashier_id: Option<Uuid>,
-    agent_access: bool,
+    session: SessionScope,
 ) -> Result<(), ApiError> {
     // 404, bukan 403, agar keberadaan order orang lain tidak bocor.
-    if actor.can_access(customer_id, cashier_id, agent_access) {
+    if actor.can_access(customer_id, cashier_id, session) {
         Ok(())
     } else {
         Err(ApiError::OrderNotFound)
@@ -260,7 +260,13 @@ pub(super) async fn lock_order(
     .fetch_one(&mut *conn)
     .await?;
 
-    authorize(actor, customer_id, cashier_id, session_id.is_some())?;
+    // Untuk perubahan, session tertutup ditolak pemanggil dengan SESSION_CLOSED,
+    // setelah retry idempotent diperiksa.
+    let scope = match session_id {
+        Some(_) => SessionScope::Open,
+        None => SessionScope::None,
+    };
+    authorize(actor, customer_id, cashier_id, scope)?;
 
     Ok(LockedOrder {
         session_id,
@@ -314,7 +320,8 @@ pub async fn create_order(
     let session = match request.session_id {
         Some(id) => {
             let session = lock_session(&mut tx, id).await?;
-            if !actor.can_access(session.customer_id, session.cashier_id, true) {
+            // Session tertutup ditolak di bawah dengan SESSION_CLOSED.
+            if !actor.can_access(session.customer_id, session.cashier_id, SessionScope::Open) {
                 return Err(ApiError::SessionNotFound);
             }
             Some(session)
@@ -523,19 +530,28 @@ pub async fn get_order(
     actor: Actor,
     Path(order_id): Path<Uuid>,
 ) -> Result<Json<OrderResponse>, ApiError> {
-    type Header = (Uuid, Option<Uuid>, bool, String, String, Uuid, i32, i64);
+    type Header = (
+        Uuid,
+        Option<Uuid>,
+        Option<String>,
+        String,
+        String,
+        Uuid,
+        i32,
+        i64,
+    );
 
     let (
         customer_id,
         cashier_id,
-        session_open,
+        session_status,
         order_number,
         status,
         version_id,
         version_number,
         total,
     ): Header = sqlx::query_as(
-        "SELECT o.customer_id, o.barista_id, COALESCE(s.status = 'open', FALSE),
+        "SELECT o.customer_id, o.barista_id, s.status,
                 o.order_number, o.status, v.id, v.version_number, v.total_amount_idr
          FROM orders o
          JOIN order_versions v ON v.id = o.current_version_id
@@ -547,7 +563,8 @@ pub async fn get_order(
     .await?
     .ok_or(ApiError::OrderNotFound)?;
 
-    authorize(actor, customer_id, cashier_id, session_open)?;
+    let scope = SessionScope::from_db(session_status.as_deref());
+    authorize(actor, customer_id, cashier_id, scope)?;
 
     let items = sqlx::query_as::<_, OrderItemData>(
         "SELECT order_item_id, product_id, product_name_snapshot AS product_name,

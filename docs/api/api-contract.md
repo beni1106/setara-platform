@@ -196,7 +196,7 @@ urut dari yang terlama. `data` berisi daftar objek seperti di atas.
 
 POST /api/v1/sessions/{session_id}/messages (header Idempotency-Key wajib)
 
-{ "type": "clarification", "body": "Mau ukuran apa?", "options": ["Small", "Large"] }
+{ "type": "clarification", "body": "Es-nya normal atau sedikit?", "options": ["Normal", "Sedikit"] }
 
 - `type`: `text` atau `clarification`. Klarifikasi tidak mengubah status order.
 - `body`: 1-2000 karakter setelah spasi di awal dan akhir dihapus.
@@ -246,8 +246,11 @@ Hak akses:
 - Kasir pertama yang mengirim pesan, merevisi, memberi keputusan, atau menutup session menjadi
   kasir untuk session dan ordernya. Membaca saja tidak dihitung.
 - Di luar hak akses: SESSION_NOT_FOUND atau ORDER_NOT_FOUND (404).
-- Mengubah apa pun di session tertutup: SESSION_CLOSED (409). Customer dan kasir masih bisa
-  membaca, sedangkan AI Agent mendapat 404.
+- Mengubah apa pun di session tertutup: SESSION_CLOSED (409).
+- Membaca session tertutup beserta order dan tiketnya: hanya customer pemiliknya dan kasir yang
+  ditetapkan. Jika session ditutup tanpa pernah punya kasir, hanya customer pemiliknya yang bisa
+  membaca. Kasir lain dan AI Agent mendapat 404.
+- Order tanpa session yang belum punya kasir tetap bisa dibaca semua kasir.
 - Order kedua di session yang sama: SESSION_HAS_ORDER (409).
 
 ## 7. Error Responses

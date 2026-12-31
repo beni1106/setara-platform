@@ -12,7 +12,7 @@ use super::{
     sessions::assign_cashier,
 };
 use crate::{
-    auth::{Actor, Role},
+    auth::{Actor, Role, SessionScope},
     dto::order::{
         ApprovalDecision, CreateApprovalData, CreateApprovalRequest, CreateApprovalResponse,
         OrderStatus, TicketData, TicketResponse, TicketStatus,
@@ -260,8 +260,10 @@ pub async fn get_ticket(
     actor: Actor,
     Path(order_id): Path<Uuid>,
 ) -> Result<Json<TicketResponse>, ApiError> {
-    let (customer_id, cashier_id, session_open): (Uuid, Option<Uuid>, bool) = sqlx::query_as(
-        "SELECT o.customer_id, o.barista_id, COALESCE(s.status = 'open', FALSE)
+    type Access = (Uuid, Option<Uuid>, Option<String>);
+
+    let (customer_id, cashier_id, session_status): Access = sqlx::query_as(
+        "SELECT o.customer_id, o.barista_id, s.status
          FROM orders o LEFT JOIN sessions s ON s.id = o.session_id
          WHERE o.id = $1",
     )
@@ -270,7 +272,8 @@ pub async fn get_ticket(
     .await?
     .ok_or(ApiError::OrderNotFound)?;
 
-    authorize(actor, customer_id, cashier_id, session_open)?;
+    let scope = SessionScope::from_db(session_status.as_deref());
+    authorize(actor, customer_id, cashier_id, scope)?;
 
     let (ticket_number, order_version_id, status, issued_at): (String, Uuid, String, String) =
         sqlx::query_as(
