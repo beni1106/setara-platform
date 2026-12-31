@@ -31,7 +31,7 @@ impl AppConfig {
             app_host: env::var("APP_HOST").unwrap_or_else(|_| "127.0.0.1".into()),
 
             app_port: env::var("APP_PORT")
-                .unwrap_or_else(|_| "8080".into())
+                .unwrap_or_else(|_| "8081".into())
                 .parse()?,
 
             cors_allowed_origin: env::var("CORS_ALLOWED_ORIGIN")
