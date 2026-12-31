@@ -89,16 +89,16 @@ Frontend:
 http://localhost:3000
 
 Core API:
-http://127.0.0.1:8080
+http://127.0.0.1:8081
 
 Health:
-http://127.0.0.1:8080/health
+http://127.0.0.1:8081/health
 
 Readiness:
-http://127.0.0.1:8080/ready
+http://127.0.0.1:8081/ready
 
 OpenAPI:
-http://127.0.0.1:8080/api-docs/openapi.json
+http://127.0.0.1:8081/api-docs/openapi.json
 
 ## Contribution
 

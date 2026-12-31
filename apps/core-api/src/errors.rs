@@ -18,6 +18,32 @@ pub enum ApiError {
     DatabaseUnavailable,
     ProductNotFound,
     InternalServerError,
+    BadRequest(&'static str),
+    Unauthorized,
+    Forbidden,
+    OrderNotFound,
+    Validation(&'static str),
+    UnknownProduct,
+    ProductUnavailable,
+    VersionConflict,
+    OrderNotEditable,
+    IdempotencyKeyReused,
+    ApprovalAlreadyRecorded,
+    OrderNotApprovable,
+    TicketNotFound,
+}
+
+impl ApiError {
+    pub fn internal(error: impl std::fmt::Display) -> Self {
+        tracing::error!(error = %error, "Internal server error");
+        Self::InternalServerError
+    }
+}
+
+impl From<sqlx::Error> for ApiError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::internal(error)
+    }
 }
 
 impl IntoResponse for ApiError {
@@ -39,6 +65,80 @@ impl IntoResponse for ApiError {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "INTERNAL_SERVER_ERROR",
                 "An unexpected server error occurred",
+            ),
+
+            Self::BadRequest(message) => (StatusCode::BAD_REQUEST, "BAD_REQUEST", message),
+
+            Self::Unauthorized => (
+                StatusCode::UNAUTHORIZED,
+                "UNAUTHORIZED",
+                "Authentication is required",
+            ),
+
+            Self::Forbidden => (
+                StatusCode::FORBIDDEN,
+                "FORBIDDEN",
+                "You are not allowed to do this",
+            ),
+
+            Self::OrderNotFound => (
+                StatusCode::NOT_FOUND,
+                "ORDER_NOT_FOUND",
+                "Order was not found",
+            ),
+
+            Self::Validation(message) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "VALIDATION_ERROR",
+                message,
+            ),
+
+            Self::UnknownProduct => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "UNKNOWN_PRODUCT",
+                "One or more products do not exist",
+            ),
+
+            Self::ProductUnavailable => (
+                StatusCode::CONFLICT,
+                "PRODUCT_UNAVAILABLE",
+                "One or more products are unavailable",
+            ),
+
+            Self::VersionConflict => (
+                StatusCode::CONFLICT,
+                "VERSION_CONFLICT",
+                "Order has changed, reload and try again",
+            ),
+
+            Self::OrderNotEditable => (
+                StatusCode::CONFLICT,
+                "ORDER_NOT_EDITABLE",
+                "Order can no longer be changed",
+            ),
+
+            Self::IdempotencyKeyReused => (
+                StatusCode::CONFLICT,
+                "IDEMPOTENCY_KEY_REUSED",
+                "Idempotency-Key was used for a different request",
+            ),
+
+            Self::ApprovalAlreadyRecorded => (
+                StatusCode::CONFLICT,
+                "APPROVAL_ALREADY_RECORDED",
+                "A different decision was already recorded for this version",
+            ),
+
+            Self::OrderNotApprovable => (
+                StatusCode::CONFLICT,
+                "ORDER_NOT_APPROVABLE",
+                "Order is not waiting for approval",
+            ),
+
+            Self::TicketNotFound => (
+                StatusCode::NOT_FOUND,
+                "TICKET_NOT_FOUND",
+                "Ticket has not been issued",
             ),
         };
 
