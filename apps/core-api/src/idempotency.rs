@@ -3,7 +3,7 @@
 //! kembar yang datang bersamaan akan menunggu, lalu menerima respons yang sama.
 //! Jika transaksi gagal, klaim ikut di-rollback.
 
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use serde::Serialize;
 use serde_json::Value;
 use sqlx::PgConnection;
@@ -93,11 +93,12 @@ impl Claim<'_> {
         &self,
         conn: &mut PgConnection,
         resource_id: Uuid,
+        status: StatusCode,
         body: &Value,
     ) -> Result<(), ApiError> {
         sqlx::query(
             "UPDATE idempotency_keys
-             SET response_status = 201, response_body = $4, resource_id = $5
+             SET response_status = $6, response_body = $4, resource_id = $5
              WHERE actor_user_id = $1 AND operation = $2 AND idempotency_key = $3",
         )
         .bind(self.actor_id)
@@ -105,6 +106,7 @@ impl Claim<'_> {
         .bind(self.key)
         .bind(body)
         .bind(resource_id)
+        .bind(status.as_u16() as i16)
         .execute(conn)
         .await?;
 

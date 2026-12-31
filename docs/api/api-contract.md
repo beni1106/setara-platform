@@ -41,6 +41,18 @@ POST /api/v1/orders/{order_id}/approvals
 
 GET /api/v1/orders/{order_id}/ticket
 
+### Sessions
+
+POST /api/v1/sessions
+
+GET /api/v1/sessions
+
+GET /api/v1/sessions/{session_id}
+
+POST /api/v1/sessions/{session_id}/messages
+
+POST /api/v1/sessions/{session_id}/close
+
 ## 4. Request Rules
 
 - All requests use JSON.
@@ -107,8 +119,12 @@ Error body: { "code": "...", "message": "..." }. Kode: BAD_REQUEST (400), UNAUTH
 FORBIDDEN (403), ORDER_NOT_FOUND (404), VERSION_CONFLICT, ORDER_NOT_EDITABLE,
 PRODUCT_UNAVAILABLE, IDEMPOTENCY_KEY_REUSED (409), VALIDATION_ERROR, UNKNOWN_PRODUCT (422).
 
-Auth development: `Authorization: Bearer dev:customer` atau `Bearer dev:barista`
-(hanya jika APP_ENV=development, perlu seed dev_users.sql).
+Auth development: `Authorization: Bearer dev:customer`, `Bearer dev:barista`, atau `Bearer dev:agent`
+(hanya jika APP_ENV=development, perlu seed dev_users.sql). Seed agent membutuhkan migration 0002,
+jadi jalankan API sekali sebelum menjalankan seed.
+
+`session_id` pada Order Creation wajib untuk AI Agent dan opsional untuk customer. Order di dalam
+session selalu milik customer session itu, dan satu session maksimal punya satu order.
 
 ## 6. Approval Rules (sementara, menunggu kesepakatan tim)
 
@@ -156,6 +172,83 @@ GET /api/v1/orders/{order_id}/ticket
 }
 
 Error 404: TICKET_NOT_FOUND (tiket belum terbit), ORDER_NOT_FOUND.
+
+## Sessions (sementara, menunggu kesepakatan tim)
+
+Satu session mewakili satu percakapan di konter. Frontend membuat session, lalu mengirim
+`session_id` ke AI Agent.
+
+POST /api/v1/sessions (customer, header Idempotency-Key wajib, tanpa body). Response 201:
+
+{
+  "data": {
+    "session_id": "UUID",
+    "status": "open",
+    "cashier_assigned": false,
+    "last_message_seq": 0,
+    "created_at": "2027-01-01T03:00:00Z",
+    "closed_at": null
+  }
+}
+
+GET /api/v1/sessions (kasir): maksimal 100 session terbuka yang belum punya kasir atau miliknya,
+urut dari yang terlama. `data` berisi daftar objek seperti di atas.
+
+POST /api/v1/sessions/{session_id}/messages (header Idempotency-Key wajib)
+
+{ "type": "clarification", "body": "Mau ukuran apa?", "options": ["Small", "Large"] }
+
+- `type`: `text` atau `clarification`. Klarifikasi tidak mengubah status order.
+- `body`: 1-2000 karakter setelah spasi di awal dan akhir dihapus.
+- `options` (opsional): teks tombol jawaban cepat. Maksimal 10, masing-masing 1-100 karakter
+  setelah spasi di awal dan akhir dihapus, dan tidak boleh ada yang sama.
+
+Response 201 berisi `message_id`, `seq`, `sender_type` (`customer`, `barista`, `ai_agent`),
+`type`, `body`, `options`, dan `created_at`.
+
+GET /api/v1/sessions/{session_id}?after=12 (polling, disarankan tiap 2 detik)
+
+{
+  "data": {
+    "session": { "session_id": "UUID", "status": "open", "last_message_seq": 13, "...": "..." },
+    "order": {
+      "order_id": "UUID",
+      "order_version_id": "UUID",
+      "version_number": 1,
+      "status": "pending_approval",
+      "total_amount_idr": 25000
+    },
+    "messages": [ { "seq": 13, "...": "..." } ]
+  }
+}
+
+- `order` bernilai null jika belum ada order. Ambil detail item lewat GET /orders/{order_id}
+  saat `version_number` berubah.
+- `messages` berisi maksimal 100 pesan dengan `seq` lebih besar dari `after`. Untuk polling
+  berikutnya, kirim `seq` terbesar yang sudah diterima di `messages`, bukan `last_message_seq`.
+
+POST /api/v1/sessions/{session_id}/close (header Idempotency-Key wajib, tanpa body). Response 200
+berisi objek session. **Order yang belum `confirmed` ikut dibatalkan (`cancelled`)**, dan session
+tidak bisa dibuka lagi. Frontend perlu meminta konfirmasi pengguna lebih dulu.
+
+Hak akses:
+
+| Aksi | Customer | Kasir | AI Agent |
+|---|---|---|---|
+| Buat session | Ya | 403 | 403 |
+| Daftar session | 403 | Ya | 403 |
+| Baca session, kirim pesan | Miliknya | Belum punya kasir atau miliknya | Session terbuka |
+| Tutup session | Miliknya | Belum punya kasir atau miliknya | 403 |
+| Buat order | Ya | 403 | Wajib `session_id` |
+| Baca order dan tiket, revisi order | Miliknya | Belum punya kasir atau miliknya | Order di session terbuka |
+| Approve atau reject | Miliknya | Belum punya kasir atau miliknya | Selalu 403 |
+
+- Kasir pertama yang mengirim pesan, merevisi, memberi keputusan, atau menutup session menjadi
+  kasir untuk session dan ordernya. Membaca saja tidak dihitung.
+- Di luar hak akses: SESSION_NOT_FOUND atau ORDER_NOT_FOUND (404).
+- Mengubah apa pun di session tertutup: SESSION_CLOSED (409). Customer dan kasir masih bisa
+  membaca, sedangkan AI Agent mendapat 404.
+- Order kedua di session yang sama: SESSION_HAS_ORDER (409).
 
 ## 7. Error Responses
 
@@ -210,8 +303,12 @@ Implemented:
 - POST /api/v1/orders/{order_id}/versions
 - POST /api/v1/orders/{order_id}/approvals
 - GET /api/v1/orders/{order_id}/ticket
+- POST /api/v1/sessions, GET /api/v1/sessions
+- GET /api/v1/sessions/{session_id}
+- POST /api/v1/sessions/{session_id}/messages
+- POST /api/v1/sessions/{session_id}/close
 
 Planned:
-- Clarification endpoints
+- Production authentication
 
 Status: Initial API contract draft.

@@ -9,6 +9,11 @@ use crate::{
             ReviseOrderRequest, TicketData, TicketResponse, TicketStatus,
         },
         product::{ProductDetailResponse, ProductListResponse, ProductResponse},
+        session::{
+            CreateMessageRequest, MessageData, MessageResponse, MessageType, SenderType,
+            SessionData, SessionDetailData, SessionDetailResponse, SessionListResponse,
+            SessionOrderSummary, SessionResponse, SessionStatus,
+        },
     },
     errors::ErrorResponse,
     handlers::{
@@ -28,7 +33,12 @@ use crate::{
         crate::handlers::orders::get_order,
         crate::handlers::orders::revise_order,
         crate::handlers::approvals::create_approval,
-        crate::handlers::approvals::get_ticket
+        crate::handlers::approvals::get_ticket,
+        crate::handlers::sessions::create_session,
+        crate::handlers::sessions::list_sessions,
+        crate::handlers::sessions::get_session,
+        crate::handlers::sessions::create_message,
+        crate::handlers::sessions::close_session
     ),
     components(schemas(
         ErrorResponse,
@@ -53,7 +63,19 @@ use crate::{
         CreateApprovalResponse,
         TicketStatus,
         TicketData,
-        TicketResponse
+        TicketResponse,
+        SessionStatus,
+        MessageType,
+        SenderType,
+        CreateMessageRequest,
+        SessionData,
+        SessionResponse,
+        SessionListResponse,
+        MessageData,
+        MessageResponse,
+        SessionOrderSummary,
+        SessionDetailData,
+        SessionDetailResponse
     )),
     info(
         title = "SETARA Core API",

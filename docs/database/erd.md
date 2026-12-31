@@ -12,7 +12,7 @@
 
 | Entity | Responsibility |
 |---|---|
-| users | Customer, barista, and admin identities |
+| users | Customer, barista, admin, and AI Agent identities |
 | products | Product catalog, price, and availability |
 | orders | Main order identity and current status |
 | order_versions | Immutable order revision history |
@@ -22,6 +22,8 @@
 | order_events | Append-only activity history |
 | order_tickets | Official confirmed order ticket |
 | idempotency_keys | Duplicate request prevention |
+| sessions | One counter conversation between customer, cashier, and AI Agent |
+| session_messages | Append-only messages of a session |
 
 ## 3. Entity Relationship Diagram
 
@@ -47,6 +49,12 @@ erDiagram
     ORDER_VERSIONS ||--o| ORDER_TICKETS : confirms
 
     USERS ||--o{ IDEMPOTENCY_KEYS : owns
+
+    USERS ||--o{ SESSIONS : starts
+    USERS |o--o{ SESSIONS : assigned_to
+    SESSIONS ||--o{ SESSION_MESSAGES : contains
+    USERS ||--o{ SESSION_MESSAGES : sends
+    SESSIONS |o--o| ORDERS : produces
 ```
 
 ## 4. Database Table Specification
@@ -60,7 +68,7 @@ Stores application user identities.
 | id | UUID | Primary Key |
 | auth_subject | TEXT | Unique, Nullable |
 | display_name | VARCHAR(150) | NOT NULL |
-| role | VARCHAR(20) | CHECK: customer, barista, admin |
+| role | VARCHAR(20) | CHECK: customer, barista, admin, ai_agent |
 | is_active | BOOLEAN | DEFAULT TRUE |
 | created_at | TIMESTAMPTZ | NOT NULL |
 | updated_at | TIMESTAMPTZ | NOT NULL |
@@ -95,12 +103,16 @@ Stores the main order identity.
 | customer_id | UUID | FK users |
 | barista_id | UUID | FK users, Nullable |
 | current_version_id | UUID | Nullable FK to order_versions(id, order_id) |
+| session_id | UUID | UNIQUE, Nullable, composite FK (session_id, customer_id) to sessions |
 | status | VARCHAR(30) | CHECK order statuses |
 | created_at | TIMESTAMPTZ | NOT NULL |
 | updated_at | TIMESTAMPTZ | NOT NULL |
 | confirmed_at | TIMESTAMPTZ | Nullable |
 
 The current version number identifies the latest active order revision.
+
+The composite session FK guarantees that an order and its session have the same customer.
+An order created by the AI Agent still belongs to that customer.
 
 ### 4.4 order_versions
 
@@ -251,6 +263,50 @@ Constraint:
 
 The same key with a different request payload must be rejected.
 
+### 4.11 sessions
+
+Stores one counter conversation. Added in migration 0002.
+
+| Column | Type | Constraint |
+|---|---|---|
+| id | UUID | Primary Key |
+| customer_id | UUID | FK users |
+| barista_id | UUID | FK users, Nullable, differs from customer_id |
+| status | VARCHAR(20) | CHECK: open, closed |
+| last_message_seq | INTEGER | DEFAULT 0, CHECK >= 0 |
+| created_at | TIMESTAMPTZ | NOT NULL |
+| updated_at | TIMESTAMPTZ | NOT NULL |
+| closed_at | TIMESTAMPTZ | Set only when status is closed |
+
+Constraint:
+
+- UNIQUE(id, customer_id)
+
+The first cashier who acts is assigned to both the session and its order.
+
+### 4.12 session_messages
+
+Stores session messages. Added in migration 0002.
+
+| Column | Type | Constraint |
+|---|---|---|
+| id | UUID | Primary Key |
+| session_id | UUID | FK sessions |
+| seq | INTEGER | CHECK > 0 |
+| sender_user_id | UUID | FK users |
+| sender_type | VARCHAR(20) | CHECK: customer, barista, ai_agent |
+| message_type | VARCHAR(20) | CHECK: text, clarification |
+| body | TEXT | 1 to 2000 characters |
+| options | TEXT[] | DEFAULT {}, at most 10, no NULL entries |
+| created_at | TIMESTAMPTZ | NOT NULL |
+
+Constraint:
+
+- UNIQUE(session_id, seq)
+
+Messages are append-only. `seq` is assigned while the session row is locked, so polling by `seq`
+cannot skip a message.
+
 ## 5. Database Constraints and Indexes
 
 Important constraints:
@@ -273,6 +329,7 @@ Recommended indexes:
 - order_approvals(order_version_id)
 - order_events(order_id, created_at)
 - order_tickets(ticket_number)
+- sessions(created_at) WHERE status = 'open'
 
 ## 6. Order State Machine
 
@@ -291,6 +348,8 @@ State transitions must be validated by Core API.
 
 Cancelled and completed are terminal states.
 
+Closing a session cancels its order unless the order is already confirmed. Clarification messages do not change the order status; only a rejection moves it to needs_clarification.
+
 Creating a new version invalidates previous-version approvals for confirmation purposes without deleting historical approval records.
 
 ## 7. Approval and Ticket Transaction
@@ -298,7 +357,7 @@ Creating a new version invalidates previous-version approvals for confirmation p
 The confirmation operation must:
 
 1. Begin a PostgreSQL transaction.
-2. Lock the order row using SELECT FOR UPDATE.
+2. Lock the session row (if any), then the order row, using SELECT FOR NO KEY UPDATE.
 3. Read the current order version.
 4. Verify customer approval for that version.
 5. Verify barista approval for that version.
@@ -307,6 +366,8 @@ The confirmation operation must:
 8. Update order status to confirmed.
 9. Record an audit event.
 10. Commit the transaction.
+
+Every transaction that touches both must lock the session before the order to avoid deadlocks.
 
 If any operation fails, roll back the transaction.
 

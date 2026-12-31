@@ -9,7 +9,7 @@ use tower_http::{cors::CorsLayer, trace::TraceLayer};
 use utoipa::OpenApi;
 
 use crate::{
-    handlers::{approvals, health, orders, products},
+    handlers::{approvals, health, orders, products, sessions},
     openapi::ApiDoc,
     state::AppState,
 };
@@ -57,6 +57,19 @@ pub fn create_router(
         .route(
             "/api/v1/orders/{order_id}/ticket",
             get(approvals::get_ticket),
+        )
+        .route(
+            "/api/v1/sessions",
+            get(sessions::list_sessions).post(sessions::create_session),
+        )
+        .route("/api/v1/sessions/{session_id}", get(sessions::get_session))
+        .route(
+            "/api/v1/sessions/{session_id}/messages",
+            post(sessions::create_message),
+        )
+        .route(
+            "/api/v1/sessions/{session_id}/close",
+            post(sessions::close_session),
         )
         .route("/api-docs/openapi.json", get(openapi_json))
         .with_state(state)

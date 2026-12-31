@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+use super::sessions::{assign_cashier, lock_session};
 use crate::{
     auth::{Actor, Role},
     dto::order::{
@@ -203,24 +204,71 @@ async fn write_version(
     })
 }
 
-/// Customer hanya boleh mengakses ordernya sendiri. Kasir boleh mengakses order
-/// yang belum punya kasir atau yang ditugaskan kepadanya.
+/// Hak akses order, lihat `Actor::can_access`.
 pub(super) fn authorize(
     actor: Actor,
     customer_id: Uuid,
     cashier_id: Option<Uuid>,
+    agent_access: bool,
 ) -> Result<(), ApiError> {
-    let allowed = match actor.role {
-        Role::Customer => actor.id == customer_id,
-        Role::Cashier => cashier_id.is_none_or(|id| id == actor.id),
-    };
-
     // 404, bukan 403, agar keberadaan order orang lain tidak bocor.
-    if allowed {
+    if actor.can_access(customer_id, cashier_id, agent_access) {
         Ok(())
     } else {
         Err(ApiError::OrderNotFound)
     }
+}
+
+pub(super) struct LockedOrder {
+    pub session_id: Option<Uuid>,
+    pub session_closed: bool,
+    pub cashier_id: Option<Uuid>,
+    pub status: String,
+    pub current_version_id: Option<Uuid>,
+}
+
+/// Mengunci order untuk diubah dan memeriksa akses. Perubahan pada order yang sama
+/// diproses satu per satu. Urutan lock: session dulu, baru order, agar tidak deadlock.
+pub(super) async fn lock_order(
+    conn: &mut PgConnection,
+    actor: Actor,
+    order_id: Uuid,
+) -> Result<LockedOrder, ApiError> {
+    // session_id tidak pernah berubah setelah order dibuat, jadi aman dibaca tanpa lock.
+    let session_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT session_id FROM orders WHERE id = $1")
+            .bind(order_id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or(ApiError::OrderNotFound)?;
+
+    let session_closed = match session_id {
+        Some(id) => lock_session(conn, id).await?.closed,
+        None => false,
+    };
+
+    let (customer_id, cashier_id, status, current_version_id): (
+        Uuid,
+        Option<Uuid>,
+        String,
+        Option<Uuid>,
+    ) = sqlx::query_as(
+        "SELECT customer_id, barista_id, status, current_version_id
+         FROM orders WHERE id = $1 FOR NO KEY UPDATE",
+    )
+    .bind(order_id)
+    .fetch_one(&mut *conn)
+    .await?;
+
+    authorize(actor, customer_id, cashier_id, session_id.is_some())?;
+
+    Ok(LockedOrder {
+        session_id,
+        session_closed,
+        cashier_id,
+        status,
+        current_version_id,
+    })
 }
 
 /// Create an order draft (version 1).
@@ -234,6 +282,7 @@ pub(super) fn authorize(
         (status = 400, body = ErrorResponse),
         (status = 401, body = ErrorResponse),
         (status = 403, body = ErrorResponse),
+        (status = 404, body = ErrorResponse),
         (status = 409, body = ErrorResponse),
         (status = 422, body = ErrorResponse)
     )
@@ -244,7 +293,7 @@ pub async fn create_order(
     headers: HeaderMap,
     body: Result<Json<CreateOrderRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    if actor.role != Role::Customer {
+    if actor.role == Role::Cashier {
         return Err(ApiError::Forbidden);
     }
 
@@ -256,10 +305,43 @@ pub async fn create_order(
         key: &key,
     };
 
+    if actor.role == Role::Agent && request.session_id.is_none() {
+        return Err(ApiError::Validation("session_id is required for AI Agent"));
+    }
+
     let mut tx = state.db.begin().await?;
+
+    let session = match request.session_id {
+        Some(id) => {
+            let session = lock_session(&mut tx, id).await?;
+            if !actor.can_access(session.customer_id, session.cashier_id, true) {
+                return Err(ApiError::SessionNotFound);
+            }
+            Some(session)
+        }
+        None => None,
+    };
 
     if let Some(previous) = claim.begin(&mut tx, &request).await? {
         return Ok((StatusCode::CREATED, Json(previous)));
+    }
+
+    // Order selalu milik customer, juga ketika agent yang membuatnya.
+    let (customer_id, cashier_id) = match &session {
+        Some(session) if session.closed => return Err(ApiError::SessionClosed),
+        Some(session) => (session.customer_id, session.cashier_id),
+        None => (actor.id, None),
+    };
+
+    if session.is_some() {
+        let has_order: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM orders WHERE session_id = $1)")
+                .bind(request.session_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if has_order {
+            return Err(ApiError::SessionHasOrder);
+        }
     }
 
     let inputs: Vec<ItemInput> = request
@@ -277,18 +359,25 @@ pub async fn create_order(
     let order_id = Uuid::new_v4();
     let order_number = format!("ORD-{}", order_id.simple().to_string().to_uppercase());
 
-    sqlx::query("INSERT INTO orders (id, order_number, customer_id) VALUES ($1, $2, $3)")
-        .bind(order_id)
-        .bind(order_number)
-        .bind(actor.id)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "INSERT INTO orders (id, order_number, customer_id, barista_id, session_id)
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(order_id)
+    .bind(order_number)
+    .bind(customer_id)
+    .bind(cashier_id)
+    .bind(request.session_id)
+    .execute(&mut *tx)
+    .await?;
 
     let data = write_version(&mut tx, order_id, 1, actor, None, items, total).await?;
     let response =
         serde_json::to_value(CreateOrderResponse { data }).map_err(ApiError::internal)?;
 
-    claim.complete(&mut tx, order_id, &response).await?;
+    claim
+        .complete(&mut tx, order_id, StatusCode::CREATED, &response)
+        .await?;
     tx.commit().await?;
 
     Ok((StatusCode::CREATED, Json(response)))
@@ -330,20 +419,15 @@ pub async fn revise_order(
 
     let mut tx = state.db.begin().await?;
 
-    // Kunci baris order: revisi bersamaan diproses satu per satu.
-    let (customer_id, cashier_id, status): (Uuid, Option<Uuid>, String) = sqlx::query_as(
-        "SELECT customer_id, barista_id, status FROM orders WHERE id = $1 FOR NO KEY UPDATE",
-    )
-    .bind(order_id)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or(ApiError::OrderNotFound)?;
-
-    authorize(actor, customer_id, cashier_id)?;
+    let order = lock_order(&mut tx, actor, order_id).await?;
 
     // Dicek sebelum expected_version agar retry tetap mendapat respons semula.
     if let Some(previous) = claim.begin(&mut tx, &request).await? {
         return Ok((StatusCode::CREATED, Json(previous)));
+    }
+
+    if order.session_closed {
+        return Err(ApiError::SessionClosed);
     }
 
     // Dibaca setelah lock, jadi sudah mencakup revisi yang baru saja commit.
@@ -354,7 +438,7 @@ pub async fn revise_order(
             .await?;
 
     if !matches!(
-        status.as_str(),
+        order.status.as_str(),
         "draft" | "needs_clarification" | "pending_approval"
     ) {
         return Err(ApiError::OrderNotEditable);
@@ -393,13 +477,14 @@ pub async fn revise_order(
         .collect();
     let (items, total) = price_items(&mut tx, &inputs).await?;
 
-    if actor.role == Role::Cashier {
-        sqlx::query("UPDATE orders SET barista_id = $2 WHERE id = $1")
-            .bind(order_id)
-            .bind(actor.id)
-            .execute(&mut *tx)
-            .await?;
-    }
+    assign_cashier(
+        &mut tx,
+        actor,
+        order.cashier_id,
+        order.session_id,
+        Some(order_id),
+    )
+    .await?;
 
     let data = write_version(
         &mut tx,
@@ -414,7 +499,9 @@ pub async fn revise_order(
     let response =
         serde_json::to_value(CreateOrderResponse { data }).map_err(ApiError::internal)?;
 
-    claim.complete(&mut tx, order_id, &response).await?;
+    claim
+        .complete(&mut tx, order_id, StatusCode::CREATED, &response)
+        .await?;
     tx.commit().await?;
 
     Ok((StatusCode::CREATED, Json(response)))
@@ -436,22 +523,31 @@ pub async fn get_order(
     actor: Actor,
     Path(order_id): Path<Uuid>,
 ) -> Result<Json<OrderResponse>, ApiError> {
-    type Header = (Uuid, Option<Uuid>, String, String, Uuid, i32, i64);
+    type Header = (Uuid, Option<Uuid>, bool, String, String, Uuid, i32, i64);
 
-    let (customer_id, cashier_id, order_number, status, version_id, version_number, total): Header =
-        sqlx::query_as(
-            "SELECT o.customer_id, o.barista_id, o.order_number, o.status,
-                    v.id, v.version_number, v.total_amount_idr
-             FROM orders o
-             JOIN order_versions v ON v.id = o.current_version_id
-             WHERE o.id = $1",
-        )
-        .bind(order_id)
-        .fetch_optional(&state.db)
-        .await?
-        .ok_or(ApiError::OrderNotFound)?;
+    let (
+        customer_id,
+        cashier_id,
+        session_open,
+        order_number,
+        status,
+        version_id,
+        version_number,
+        total,
+    ): Header = sqlx::query_as(
+        "SELECT o.customer_id, o.barista_id, COALESCE(s.status = 'open', FALSE),
+                o.order_number, o.status, v.id, v.version_number, v.total_amount_idr
+         FROM orders o
+         JOIN order_versions v ON v.id = o.current_version_id
+         LEFT JOIN sessions s ON s.id = o.session_id
+         WHERE o.id = $1",
+    )
+    .bind(order_id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or(ApiError::OrderNotFound)?;
 
-    authorize(actor, customer_id, cashier_id)?;
+    authorize(actor, customer_id, cashier_id, session_open)?;
 
     let items = sqlx::query_as::<_, OrderItemData>(
         "SELECT order_item_id, product_id, product_name_snapshot AS product_name,
