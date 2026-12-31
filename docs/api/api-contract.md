@@ -85,6 +85,31 @@ Response:
   }
 }
 
+## Order Revision (sementara, menunggu kesepakatan tim)
+
+POST /api/v1/orders/{order_id}/versions (header Idempotency-Key wajib)
+
+{
+  "expected_version": 1,
+  "items": [
+    { "order_item_id": "UUID (item lama)", "product_id": "UUID", "quantity": 3 },
+    { "product_id": "UUID", "quantity": 1 }
+  ],
+  "change_summary": "opsional"
+}
+
+`items` adalah daftar lengkap versi baru. Semua item dihitung ulang dengan harga katalog saat ini.
+Response 201 sama seperti Order Creation.
+
+GET /api/v1/orders/{order_id} mengembalikan versi aktif beserta item.
+
+Error body: { "code": "...", "message": "..." }. Kode: BAD_REQUEST (400), UNAUTHORIZED (401),
+FORBIDDEN (403), ORDER_NOT_FOUND (404), VERSION_CONFLICT, ORDER_NOT_EDITABLE,
+PRODUCT_UNAVAILABLE, IDEMPOTENCY_KEY_REUSED (409), VALIDATION_ERROR, UNKNOWN_PRODUCT (422).
+
+Auth development: `Authorization: Bearer dev:customer` atau `Bearer dev:barista`
+(hanya jika APP_ENV=development, perlu seed dev_users.sql).
+
 ## 6. Approval Rules
 
 - Customer and barista must approve the same version.
@@ -139,14 +164,13 @@ AI Runtime:
 ## 10. Current Implementation Status
 
 Implemented:
-- GET /health
-- GET /ready
-- GET /api-docs/openapi.json
+- GET /health, /ready, /api-docs/openapi.json
+- GET /api/v1/products, /api/v1/products/{product_id}
+- POST /api/v1/orders
+- GET /api/v1/orders/{order_id}
+- POST /api/v1/orders/{order_id}/versions
 
 Planned:
-- Product endpoints
-- Order endpoints
-- Versioning endpoints
 - Approval endpoints
 - Ticket endpoints
 - Clarification endpoints

@@ -5,7 +5,8 @@ use crate::{
         order::{
             ApprovalDecision, CreateApprovalData, CreateApprovalRequest, CreateApprovalResponse,
             CreateOrderData, CreateOrderItemRequest, CreateOrderRequest, CreateOrderResponse,
-            OrderStatus,
+            OrderData, OrderItemData, OrderResponse, OrderStatus, ReviseOrderItemRequest,
+            ReviseOrderRequest,
         },
         product::{ProductDetailResponse, ProductListResponse, ProductResponse},
     },
@@ -22,7 +23,10 @@ use crate::{
         crate::handlers::health::health,
         crate::handlers::health::ready,
         products::list_products,
-        products::get_product
+        products::get_product,
+        crate::handlers::orders::create_order,
+        crate::handlers::orders::get_order,
+        crate::handlers::orders::revise_order
     ),
     components(schemas(
         ErrorResponse,
@@ -36,6 +40,11 @@ use crate::{
         CreateOrderRequest,
         CreateOrderData,
         CreateOrderResponse,
+        ReviseOrderItemRequest,
+        ReviseOrderRequest,
+        OrderItemData,
+        OrderData,
+        OrderResponse,
         ApprovalDecision,
         CreateApprovalRequest,
         CreateApprovalData,

@@ -1,7 +1,7 @@
 use axum::{
     Json, Router,
     http::{HeaderValue, Method, header},
-    routing::get,
+    routing::{get, post},
 };
 
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
@@ -9,7 +9,7 @@ use tower_http::{cors::CorsLayer, trace::TraceLayer};
 use utoipa::OpenApi;
 
 use crate::{
-    handlers::{health, products},
+    handlers::{health, orders, products},
     openapi::ApiDoc,
     state::AppState,
 };
@@ -44,6 +44,12 @@ pub fn create_router(
         .route("/ready", get(health::ready))
         .route("/api/v1/products", get(products::list_products))
         .route("/api/v1/products/{product_id}", get(products::get_product))
+        .route("/api/v1/orders", post(orders::create_order))
+        .route("/api/v1/orders/{order_id}", get(orders::get_order))
+        .route(
+            "/api/v1/orders/{order_id}/versions",
+            post(orders::revise_order),
+        )
         .route("/api-docs/openapi.json", get(openapi_json))
         .with_state(state)
         .layer(cors)

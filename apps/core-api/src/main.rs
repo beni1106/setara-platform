@@ -1,11 +1,16 @@
+mod auth;
 mod config;
 mod database;
 mod dto;
 mod errors;
 mod handlers;
+mod idempotency;
 mod openapi;
 mod routes;
 mod state;
+
+#[cfg(test)]
+mod tests;
 
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
@@ -39,7 +44,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tracing::info!("Database migrations applied successfully");
 
     // Initialize shared application state.
-    let app_state = AppState { db: db_pool };
+    let app_state = AppState {
+        db: db_pool,
+        dev_auth_enabled: config.dev_auth_enabled,
+    };
 
     // Initialize application routes and middleware.
     let app = routes::create_router(app_state, &config.cors_allowed_origin)?;
