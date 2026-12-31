@@ -947,9 +947,9 @@ async fn agent_revision_requires_new_approval(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn concurrent_session_actions_stay_consistent(pool: PgPool) {
+async fn concurrent_orders_in_one_session_create_one(pool: PgPool) {
     let app = app(&pool).await;
-    let (session, id) = new_session(&app, "s").await;
+    let (_, id) = new_session(&app, "s").await;
     let mut body = items(1);
     body["session_id"] = id;
 
@@ -965,30 +965,188 @@ async fn concurrent_session_actions_stay_consistent(pool: PgPool) {
     assert_eq!(created.0, StatusCode::CREATED, "{}", created.1);
     assert_error(&refused, StatusCode::CONFLICT, "SESSION_HAS_ORDER");
     assert_eq!(count(&pool, "orders").await, 1);
+}
 
-    // Approval terakhir balapan dengan penutupan: confirmed dengan tiket,
-    // atau cancelled tanpa tiket. Tidak pernah campuran.
-    let order = format!(
-        "/api/v1/orders/{}",
-        created.1["data"]["order_id"].as_str().unwrap()
-    );
-    let v1 = &created.1["data"]["order_version_id"];
-    decide(&app, &order, "customer", "c", v1, "approved").await;
-    let close = format!("{session}/close");
-    let (decided, closed) = tokio::join!(
-        decide(&app, &order, "barista", "d", v1, "approved"),
-        post(&app, &close, "customer", "e", Value::Null),
-    );
-    assert_eq!(closed.0, StatusCode::OK, "{}", closed.1);
-    let (_, body) = get(&app, &order, "customer").await;
-    if decided.0 == StatusCode::CREATED {
-        assert_eq!(body["data"]["status"], "confirmed");
-        assert_eq!(count(&pool, "order_tickets").await, 1);
-    } else {
-        assert_error(&decided, StatusCode::CONFLICT, "SESSION_CLOSED");
-        assert_eq!(body["data"]["status"], "cancelled");
-        assert_eq!(count(&pool, "order_tickets").await, 0);
+#[sqlx::test]
+async fn closing_races_with_last_approval(pool: PgPool) {
+    let app = app(&pool).await;
+    let mut tickets = 0;
+
+    // Pemenangnya boleh siapa saja, tapi hasilnya tidak pernah campuran.
+    for round in 0..10 {
+        let key = format!("round-{round}");
+        let (session, id) = new_session(&app, &key).await;
+        let mut body = items(1);
+        body["session_id"] = id;
+        let (_, created) = post(&app, "/api/v1/orders", "agent", &key, body).await;
+        let order = format!(
+            "/api/v1/orders/{}",
+            created["data"]["order_id"].as_str().unwrap()
+        );
+        let v1 = &created["data"]["order_version_id"];
+        decide(&app, &order, "customer", &key, v1, "approved").await;
+
+        let close = format!("{session}/close");
+        let approve = decide(&app, &order, "barista", &key, v1, "approved");
+        let shut = post(&app, &close, "customer", &key, Value::Null);
+        // Bergantian siapa yang dimulai lebih dulu.
+        let (decided, closed) = if round % 2 == 0 {
+            tokio::join!(approve, shut)
+        } else {
+            let (closed, decided) = tokio::join!(shut, approve);
+            (decided, closed)
+        };
+
+        assert_eq!(closed.0, StatusCode::OK, "{}", closed.1);
+        let (_, body) = get(&app, &order, "customer").await;
+        if decided.0 == StatusCode::CREATED {
+            tickets += 1;
+            assert_eq!(body["data"]["status"], "confirmed");
+            assert_eq!(ticket(&app, &order, "customer").await.0, StatusCode::OK);
+        } else {
+            assert_error(&decided, StatusCode::CONFLICT, "SESSION_CLOSED");
+            assert_eq!(body["data"]["status"], "cancelled");
+            let response = ticket(&app, &order, "customer").await;
+            assert_error(&response, StatusCode::NOT_FOUND, "TICKET_NOT_FOUND");
+        }
+        assert_eq!(count(&pool, "order_tickets").await, tickets);
     }
+}
+
+/// Kasir yang tercatat di session dan di ordernya.
+async fn assigned_cashiers(pool: &PgPool, session_id: &Value) -> (Option<String>, Option<String>) {
+    sqlx::query_as(
+        "SELECT su.auth_subject, ou.auth_subject
+         FROM sessions s JOIN orders o ON o.session_id = s.id
+         LEFT JOIN users su ON su.id = s.barista_id
+         LEFT JOIN users ou ON ou.id = o.barista_id
+         WHERE s.id = $1::text::uuid",
+    )
+    .bind(session_id.as_str().unwrap())
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test]
+async fn concurrent_cashiers_only_one_is_assigned(pool: PgPool) {
+    let app = app(&pool).await;
+    add_users(&pool).await;
+
+    // Kasir kedua bertindak lewat pesan, lalu lewat approval pada order yang sama.
+    for round in 0..6 {
+        let key = format!("round-{round}");
+        let (session, id) = new_session(&app, &key).await;
+        let mut body = items(1);
+        body["session_id"] = id.clone();
+        let (_, created) = post(&app, "/api/v1/orders", "agent", &key, body).await;
+        let order = format!(
+            "/api/v1/orders/{}",
+            created["data"]["order_id"].as_str().unwrap()
+        );
+        let v1 = &created["data"]["order_version_id"];
+
+        let messages = format!("{session}/messages");
+        let first = post(&app, &messages, "barista", &key, text("a"));
+        let (a, b) = if round % 2 == 0 {
+            tokio::join!(first, post(&app, &messages, "barista2", &key, text("b")))
+        } else {
+            tokio::join!(
+                first,
+                decide(&app, &order, "barista2", &key, v1, "approved")
+            )
+        };
+
+        let winner = if a.0 == StatusCode::CREATED {
+            assert_eq!(b.0, StatusCode::NOT_FOUND, "{}", b.1);
+            "dev:barista"
+        } else {
+            assert_eq!(a.0, StatusCode::NOT_FOUND, "{}", a.1);
+            assert_eq!(b.0, StatusCode::CREATED, "{}", b.1);
+            "dev:barista2"
+        };
+        let expected = Some(winner.to_owned());
+        assert_eq!(
+            assigned_cashiers(&pool, &id).await,
+            (expected.clone(), expected)
+        );
+    }
+}
+
+#[sqlx::test]
+async fn closing_assigns_the_cashier(pool: PgPool) {
+    let app = app(&pool).await;
+    add_users(&pool).await;
+    let (session, id) = new_session(&app, "s").await;
+    let (order, _) = session_order(&app, &id, "agent").await;
+
+    let close = format!("{session}/close");
+    let (status, body) = post(&app, &close, "barista", "c", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["cashier_assigned"], true);
+
+    let expected = Some("dev:barista".to_owned());
+    assert_eq!(
+        assigned_cashiers(&pool, &id).await,
+        (expected.clone(), expected)
+    );
+    assert_eq!(get(&app, &order, "barista").await.0, StatusCode::OK);
+    let response = get(&app, &session, "barista2").await;
+    assert_error(&response, StatusCode::NOT_FOUND, "SESSION_NOT_FOUND");
+}
+
+#[sqlx::test]
+async fn polling_returns_100_messages_then_the_rest(pool: PgPool) {
+    let app = app(&pool).await;
+    let (session, _) = new_session(&app, "s").await;
+    let messages = format!("{session}/messages");
+    for n in 1..=101 {
+        let content = text(&format!("pesan {n}"));
+        let (status, body) = post(&app, &messages, "customer", &n.to_string(), content).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+
+    let (_, body) = get(&app, &session, "barista").await;
+    assert_eq!(body["data"]["session"]["last_message_seq"], 101);
+    let numbers: Vec<i64> = body["data"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| message["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(numbers, (1..=100).collect::<Vec<i64>>());
+
+    let (_, body) = get(&app, &format!("{session}?after=100"), "barista").await;
+    let rest = body["data"]["messages"].as_array().unwrap();
+    assert_eq!(rest.len(), 1);
+    assert_eq!(rest[0]["seq"], 101);
+    assert_eq!(rest[0]["body"], "pesan 101");
+}
+
+#[sqlx::test]
+async fn order_without_session_still_works(pool: PgPool) {
+    let app = app(&pool).await;
+    // Session lain yang ditutup tidak boleh memengaruhi order tanpa session.
+    let (session, _) = new_session(&app, "s").await;
+    let (order, v1) = new_order(&app).await;
+    let close = format!("{session}/close");
+    post(&app, &close, "customer", "c", Value::Null).await;
+
+    let unlinked: bool = sqlx::query_scalar("SELECT session_id IS NULL FROM orders")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(unlinked);
+
+    decide(&app, &order, "customer", "c1", &v1, "approved").await;
+    let uri = format!("{order}/versions");
+    let (status, revised) = post(&app, &uri, "barista", "r", revision(1, 2)).await;
+    assert_eq!(status, StatusCode::CREATED, "{revised}");
+    let v2 = &revised["data"]["order_version_id"];
+    decide(&app, &order, "customer", "c2", v2, "approved").await;
+    let (_, body) = decide(&app, &order, "barista", "b", v2, "approved").await;
+    assert_eq!(body["data"]["order_status"], "confirmed");
+    assert_eq!(ticket(&app, &order, "customer").await.0, StatusCode::OK);
 }
 
 #[sqlx::test]
