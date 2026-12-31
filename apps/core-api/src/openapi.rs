@@ -6,7 +6,7 @@ use crate::{
             ApprovalDecision, CreateApprovalData, CreateApprovalRequest, CreateApprovalResponse,
             CreateOrderData, CreateOrderItemRequest, CreateOrderRequest, CreateOrderResponse,
             OrderData, OrderItemData, OrderResponse, OrderStatus, ReviseOrderItemRequest,
-            ReviseOrderRequest,
+            ReviseOrderRequest, TicketData, TicketResponse, TicketStatus,
         },
         product::{ProductDetailResponse, ProductListResponse, ProductResponse},
     },
@@ -26,7 +26,9 @@ use crate::{
         products::get_product,
         crate::handlers::orders::create_order,
         crate::handlers::orders::get_order,
-        crate::handlers::orders::revise_order
+        crate::handlers::orders::revise_order,
+        crate::handlers::approvals::create_approval,
+        crate::handlers::approvals::get_ticket
     ),
     components(schemas(
         ErrorResponse,
@@ -48,7 +50,10 @@ use crate::{
         ApprovalDecision,
         CreateApprovalRequest,
         CreateApprovalData,
-        CreateApprovalResponse
+        CreateApprovalResponse,
+        TicketStatus,
+        TicketData,
+        TicketResponse
     )),
     info(
         title = "SETARA Core API",

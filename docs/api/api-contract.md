@@ -110,13 +110,52 @@ PRODUCT_UNAVAILABLE, IDEMPOTENCY_KEY_REUSED (409), VALIDATION_ERROR, UNKNOWN_PRO
 Auth development: `Authorization: Bearer dev:customer` atau `Bearer dev:barista`
 (hanya jika APP_ENV=development, perlu seed dev_users.sql).
 
-## 6. Approval Rules
+## 6. Approval Rules (sementara, menunggu kesepakatan tim)
 
-- Customer and barista must approve the same version.
+- Customer and cashier (role `barista`) must approve the same version.
 - Approval must reference the current order version.
 - Unauthorized approval must be rejected.
 - Duplicate approval must be handled safely.
 - Ticket generation requires both valid approvals.
+
+POST /api/v1/orders/{order_id}/approvals (header Idempotency-Key wajib)
+
+{ "order_version_id": "UUID", "decision": "approved" }
+
+`decision`: `approved` atau `rejected`. Response 201:
+
+{
+  "data": {
+    "order_id": "UUID",
+    "order_version_id": "UUID",
+    "decision": "approved",
+    "order_status": "pending_approval"
+  }
+}
+
+- Baru satu pihak setuju: `order_status` tetap `pending_approval`.
+- Kedua pihak setuju: `order_status` menjadi `confirmed` dan satu tiket terbit.
+- Salah satu menolak: `order_status` menjadi `needs_clarification`. Order harus direvisi,
+  lalu versi baru membutuhkan approval dari kedua pihak.
+- Kasir pertama yang memberi keputusan menjadi kasir order tersebut.
+- Mengirim ulang keputusan yang sama untuk versi yang sama aman (201, tanpa data ganda).
+
+Error 409: VERSION_CONFLICT (bukan versi aktif), APPROVAL_ALREADY_RECORDED (keputusan berbeda
+sudah tercatat), ORDER_NOT_APPROVABLE (order tidak sedang menunggu approval).
+
+GET /api/v1/orders/{order_id}/ticket
+
+{
+  "data": {
+    "ticket_number": "TKT-...",
+    "order_id": "UUID",
+    "order_version_id": "UUID",
+    "status": "issued",
+    "issued_at": "2027-01-01T03:00:00Z"
+  }
+}
+
+Error 404: TICKET_NOT_FOUND (tiket belum terbit), ORDER_NOT_FOUND.
 
 ## 7. Error Responses
 
@@ -169,10 +208,10 @@ Implemented:
 - POST /api/v1/orders
 - GET /api/v1/orders/{order_id}
 - POST /api/v1/orders/{order_id}/versions
+- POST /api/v1/orders/{order_id}/approvals
+- GET /api/v1/orders/{order_id}/ticket
 
 Planned:
-- Approval endpoints
-- Ticket endpoints
 - Clarification endpoints
 
 Status: Initial API contract draft.

@@ -205,7 +205,11 @@ async fn write_version(
 
 /// Customer hanya boleh mengakses ordernya sendiri. Kasir boleh mengakses order
 /// yang belum punya kasir atau yang ditugaskan kepadanya.
-fn authorize(actor: Actor, customer_id: Uuid, cashier_id: Option<Uuid>) -> Result<(), ApiError> {
+pub(super) fn authorize(
+    actor: Actor,
+    customer_id: Uuid,
+    cashier_id: Option<Uuid>,
+) -> Result<(), ApiError> {
     let allowed = match actor.role {
         Role::Customer => actor.id == customer_id,
         Role::Cashier => cashier_id.is_none_or(|id| id == actor.id),

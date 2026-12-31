@@ -28,6 +28,9 @@ pub enum ApiError {
     VersionConflict,
     OrderNotEditable,
     IdempotencyKeyReused,
+    ApprovalAlreadyRecorded,
+    OrderNotApprovable,
+    TicketNotFound,
 }
 
 impl ApiError {
@@ -118,6 +121,24 @@ impl IntoResponse for ApiError {
                 StatusCode::CONFLICT,
                 "IDEMPOTENCY_KEY_REUSED",
                 "Idempotency-Key was used for a different request",
+            ),
+
+            Self::ApprovalAlreadyRecorded => (
+                StatusCode::CONFLICT,
+                "APPROVAL_ALREADY_RECORDED",
+                "A different decision was already recorded for this version",
+            ),
+
+            Self::OrderNotApprovable => (
+                StatusCode::CONFLICT,
+                "ORDER_NOT_APPROVABLE",
+                "Order is not waiting for approval",
+            ),
+
+            Self::TicketNotFound => (
+                StatusCode::NOT_FOUND,
+                "TICKET_NOT_FOUND",
+                "Ticket has not been issued",
             ),
         };
 

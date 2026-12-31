@@ -128,19 +128,26 @@ pub struct OrderResponse {
 // APPROVAL
 // ==========================================
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalDecision {
     Approved,
     Rejected,
 }
 
-#[derive(Debug, Clone, Deserialize, ToSchema)]
+impl ApprovalDecision {
+    pub fn as_db(self) -> &'static str {
+        match self {
+            Self::Approved => "approved",
+            Self::Rejected => "rejected",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateApprovalRequest {
-    #[allow(dead_code)] // Dipakai di tahap approval.
     pub order_version_id: Uuid,
-    #[allow(dead_code)] // Dipakai di tahap approval.
     pub decision: ApprovalDecision,
 }
 
@@ -155,4 +162,40 @@ pub struct CreateApprovalData {
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct CreateApprovalResponse {
     pub data: CreateApprovalData,
+}
+
+// ==========================================
+// TICKET
+// ==========================================
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TicketStatus {
+    Issued,
+    InPreparation,
+    Ready,
+    Completed,
+    Cancelled,
+}
+
+impl TicketStatus {
+    pub fn from_db(value: &str) -> Result<Self, ApiError> {
+        serde_json::from_value(Value::String(value.to_owned())).map_err(ApiError::internal)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct TicketData {
+    pub ticket_number: String,
+    pub order_id: Uuid,
+    pub order_version_id: Uuid,
+    pub status: TicketStatus,
+    /// Waktu terbit dalam UTC, format RFC 3339.
+    #[schema(format = DateTime)]
+    pub issued_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct TicketResponse {
+    pub data: TicketData,
 }

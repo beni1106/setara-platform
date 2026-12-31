@@ -177,3 +177,220 @@ async fn concurrent_revisions_only_one_wins(pool: PgPool) {
     statuses.sort();
     assert_eq!(statuses, [201, 409]);
 }
+
+/// Membuat order sebagai customer. Mengembalikan URL order dan id versi 1.
+async fn new_order(app: &Router) -> (String, Value) {
+    let (status, body) = send(app, "POST", "/api/v1/orders", "customer", "new", items(1)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["data"]["order_id"].as_str().unwrap();
+    (
+        format!("/api/v1/orders/{id}"),
+        body["data"]["order_version_id"].clone(),
+    )
+}
+
+async fn decide(
+    app: &Router,
+    order: &str,
+    user: &str,
+    key: &str,
+    version: &Value,
+    decision: &str,
+) -> (StatusCode, Value) {
+    let body = json!({ "order_version_id": version, "decision": decision });
+    send(app, "POST", &format!("{order}/approvals"), user, key, body).await
+}
+
+async fn ticket(app: &Router, order: &str, user: &str) -> (StatusCode, Value) {
+    let uri = format!("{order}/ticket");
+    send(app, "GET", &uri, user, "", Value::Null).await
+}
+
+#[sqlx::test]
+async fn both_approvals_issue_one_ticket(pool: PgPool) {
+    let app = app(&pool).await;
+    let (order, v1) = new_order(&app).await;
+
+    let (status, body) = decide(&app, &order, "customer", "c1", &v1, "approved").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["data"]["order_status"], "pending_approval");
+
+    // Satu approval belum cukup.
+    let (status, body) = ticket(&app, &order, "customer").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["code"], "TICKET_NOT_FOUND");
+    assert_eq!(count(&pool, "order_tickets").await, 0);
+
+    let (status, body) = decide(&app, &order, "barista", "b1", &v1, "approved").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["data"]["order_status"], "confirmed");
+
+    let (status, issued) = ticket(&app, &order, "customer").await;
+    assert_eq!(status, StatusCode::OK, "{issued}");
+    assert_eq!(issued["data"]["order_version_id"], v1);
+    assert_eq!(issued["data"]["status"], "issued");
+    assert_eq!(ticket(&app, &order, "barista").await.1, issued);
+
+    let (assigned, confirmed): (bool, bool) =
+        sqlx::query_as("SELECT barista_id IS NOT NULL, confirmed_at IS NOT NULL FROM orders")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(assigned && confirmed);
+
+    let mut events: Vec<String> = sqlx::query_scalar("SELECT event_type FROM order_events")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    events.sort();
+    assert_eq!(
+        events,
+        [
+            "order.approved",
+            "order.approved",
+            "order.confirmed",
+            "order.created"
+        ]
+    );
+
+    // Order yang sudah dikonfirmasi tidak bisa direvisi.
+    let change = json!({ "expected_version": 1, "items": items(2)["items"] });
+    let uri = format!("{order}/versions");
+    let (status, body) = send(&app, "POST", &uri, "customer", "r1", change).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["code"], "ORDER_NOT_EDITABLE");
+}
+
+#[sqlx::test]
+async fn revision_requires_new_approvals(pool: PgPool) {
+    let app = app(&pool).await;
+    let (order, v1) = new_order(&app).await;
+    decide(&app, &order, "customer", "c1", &v1, "approved").await;
+
+    let change = json!({ "expected_version": 1, "items": items(2)["items"] });
+    let uri = format!("{order}/versions");
+    let (status, revised) = send(&app, "POST", &uri, "barista", "r1", change).await;
+    assert_eq!(status, StatusCode::CREATED, "{revised}");
+    let v2 = &revised["data"]["order_version_id"];
+
+    let (status, body) = decide(&app, &order, "barista", "b1", &v1, "approved").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["code"], "VERSION_CONFLICT");
+
+    // Approval customer untuk versi 1 tidak ikut ke versi 2.
+    let (_, body) = decide(&app, &order, "barista", "b2", v2, "approved").await;
+    assert_eq!(body["data"]["order_status"], "pending_approval");
+    assert_eq!(count(&pool, "order_tickets").await, 0);
+
+    let (_, body) = decide(&app, &order, "customer", "c2", v2, "approved").await;
+    assert_eq!(body["data"]["order_status"], "confirmed");
+    assert_eq!(
+        &ticket(&app, &order, "customer").await.1["data"]["order_version_id"],
+        v2
+    );
+}
+
+#[sqlx::test]
+async fn rejection_requires_revision(pool: PgPool) {
+    let app = app(&pool).await;
+    let (order, v1) = new_order(&app).await;
+
+    let (status, body) = decide(&app, &order, "barista", "b1", &v1, "rejected").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["data"]["order_status"], "needs_clarification");
+
+    let (status, body) = decide(&app, &order, "customer", "c1", &v1, "approved").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["code"], "ORDER_NOT_APPROVABLE");
+
+    let change = json!({ "expected_version": 1, "items": items(2)["items"] });
+    let uri = format!("{order}/versions");
+    let (_, revised) = send(&app, "POST", &uri, "customer", "r1", change).await;
+    assert_eq!(revised["data"]["status"], "pending_approval");
+    let v2 = &revised["data"]["order_version_id"];
+
+    decide(&app, &order, "customer", "c2", v2, "approved").await;
+    let (_, body) = decide(&app, &order, "barista", "b2", v2, "approved").await;
+    assert_eq!(body["data"]["order_status"], "confirmed");
+}
+
+#[sqlx::test]
+async fn repeated_decisions_are_safe(pool: PgPool) {
+    let app = app(&pool).await;
+    let (order, v1) = new_order(&app).await;
+
+    let first = decide(&app, &order, "customer", "c1", &v1, "approved").await;
+    assert_eq!(first.0, StatusCode::CREATED, "{}", first.1);
+    // Key sama maupun key baru: tidak ada approval kedua.
+    for key in ["c1", "c2"] {
+        let again = decide(&app, &order, "customer", key, &v1, "approved").await;
+        assert_eq!(again, first);
+    }
+
+    let (status, body) = decide(&app, &order, "customer", "c3", &v1, "rejected").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["code"], "APPROVAL_ALREADY_RECORDED");
+    let (status, _) = decide(&app, &order, "customer", "", &v1, "approved").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    assert_eq!(count(&pool, "order_approvals").await, 1);
+    assert_eq!(count(&pool, "order_events").await, 2);
+}
+
+#[sqlx::test]
+async fn outsiders_cannot_approve(pool: PgPool) {
+    let app = app(&pool).await;
+    let (order, v1) = new_order(&app).await;
+    sqlx::query(
+        "INSERT INTO users (auth_subject, display_name, role) VALUES
+             ('dev:customer2', 'Customer 2', 'customer'),
+             ('dev:barista2', 'Barista 2', 'barista'),
+             ('dev:admin', 'Admin', 'admin')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    for (user, expected) in [
+        ("nobody", StatusCode::UNAUTHORIZED),
+        ("admin", StatusCode::FORBIDDEN),
+        ("customer2", StatusCode::NOT_FOUND),
+    ] {
+        let (status, _) = decide(&app, &order, user, "x", &v1, "approved").await;
+        assert_eq!(status, expected, "{user}");
+    }
+
+    // Setelah satu kasir memberi keputusan, kasir lain tidak punya akses.
+    decide(&app, &order, "barista", "b1", &v1, "approved").await;
+    let (status, _) = decide(&app, &order, "barista2", "b2", &v1, "approved").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(count(&pool, "order_approvals").await, 1);
+
+    decide(&app, &order, "customer", "c1", &v1, "approved").await;
+    for user in ["customer2", "barista2"] {
+        let (status, body) = ticket(&app, &order, user).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["code"], "ORDER_NOT_FOUND");
+    }
+}
+
+#[sqlx::test]
+async fn concurrent_approvals_issue_one_ticket(pool: PgPool) {
+    let app = app(&pool).await;
+    let (order, v1) = new_order(&app).await;
+
+    let (a, b, c, d) = tokio::join!(
+        decide(&app, &order, "customer", "c1", &v1, "approved"),
+        decide(&app, &order, "customer", "c1", &v1, "approved"),
+        decide(&app, &order, "barista", "b1", &v1, "approved"),
+        decide(&app, &order, "barista", "b2", &v1, "approved"),
+    );
+    for (status, body) in [a, b, c, d] {
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+
+    assert_eq!(count(&pool, "order_approvals").await, 2);
+    assert_eq!(count(&pool, "order_tickets").await, 1);
+    let (status, _) = ticket(&app, &order, "customer").await;
+    assert_eq!(status, StatusCode::OK);
+}
