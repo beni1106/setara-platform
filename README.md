@@ -13,7 +13,8 @@ Pesanan baru menjadi tiket setelah pelanggan dan kasir menyetujui versi pesanan 
 - Persetujuan pelanggan dan kasir, lalu pembuatan tiket
 - Session percakapan: pesan, klarifikasi, dan penutupan session
 - Role `ai_agent` beserta batas aksesnya
-- Auth khusus development
+- Auth untuk demo online: token tamu, kode akses kasir, dan token AI Agent
+- Auth khusus development (`dev:*`)
 
 **Sedang dikerjakan**
 
@@ -23,7 +24,7 @@ Pesanan baru menjadi tiket setelah pelanggan dan kasir menyetujui versi pesanan 
 
 - Frontend SETARA. `apps/web` masih halaman bawaan Next.js dan belum terhubung ke Core API.
 - AI runtime. Folder `apps/ai-runtime` belum ada.
-- Auth production
+- Akun kasir perorangan. Saat ini semua kasir memakai satu kode akses dan satu akun.
 
 ## Teknologi
 
@@ -184,8 +185,12 @@ npm run dev
 | `APP_HOST` | `127.0.0.1` | Alamat Core API |
 | `APP_PORT` | `8081` | Port Core API |
 | `APP_ENV` | `development` | Auth development hanya aktif kalau nilainya `development` |
+| `CASHIER_ACCESS_CODE` | kosong | Kode yang ditukar kasir dengan token. Panjangnya 12-200 karakter |
+| `AGENT_API_TOKEN` | kosong | Token rahasia AI Agent, minimal 32 karakter. Hanya untuk server, jangan dipakai di frontend |
 | `CORS_ALLOWED_ORIGIN` | `http://localhost:3000` | Alamat frontend yang boleh memanggil API dari browser |
 | `RUST_LOG` | `setara_core_api=debug,tower_http=info` | Tingkat detail log |
+
+`CASHIER_ACCESS_CODE` dan `AGENT_API_TOKEN` boleh kosong di development. Di mode lain, Core API menolak start kalau salah satunya kosong, terlalu pendek, atau nilainya sama. Pakai huruf dan angka acak supaya tidak bentrok dengan format `.env`.
 
 ## Endpoint
 
@@ -194,6 +199,8 @@ npm run dev
 | GET | `/health` | Cek API hidup | Publik |
 | GET | `/ready` | Cek API dan koneksi database | Publik |
 | GET | `/api-docs/openapi.json` | Dokumen OpenAPI | Publik |
+| POST | `/api/v1/auth/guest` | Buat identitas tamu dan token | Publik |
+| POST | `/api/v1/auth/cashier` | Tukar kode akses kasir dengan token | Publik, butuh kode kasir |
 | GET | `/api/v1/products` | Daftar produk | Publik |
 | GET | `/api/v1/products/{product_id}` | Detail produk | Publik |
 | POST | `/api/v1/orders` | Buat pesanan | Pelanggan, AI Agent |
@@ -215,9 +222,21 @@ Batas akses tiap role:
 
 Semua request `POST` ke pesanan dan session wajib memakai header `Idempotency-Key`. Format request, response, dan error ada di [kontrak API](docs/api/api-contract.md).
 
-## Auth Development
+## Auth
 
-Endpoint pesanan dan session membutuhkan header `Authorization: Bearer <token>`. Token ini baru bisa dipakai setelah `dev_users.sql` dimasukkan.
+Endpoint pesanan dan session membutuhkan header `Authorization: Bearer <token>`.
+
+| Role | Cara mendapat token | Masa berlaku |
+|---|---|---|
+| Pelanggan | `POST /api/v1/auth/guest` | 24 jam |
+| Kasir | `POST /api/v1/auth/cashier` dengan kode akses | 12 jam |
+| AI Agent | Nilai `AGENT_API_TOKEN`, hanya di server | Sampai nilainya diganti |
+
+Aturan pemakaian token untuk frontend dan AI runtime ada di [kontrak API](docs/api/api-contract.md#auth).
+
+### Token development
+
+Untuk development, ada token siap pakai. Token ini baru bisa dipakai setelah `dev_users.sql` dimasukkan.
 
 | Token | Role |
 |---|---|
@@ -235,7 +254,7 @@ Invoke-RestMethod http://127.0.0.1:8081/api/v1/sessions -Headers @{ Authorizatio
 curl http://127.0.0.1:8081/api/v1/sessions -H "Authorization: Bearer dev:barista"
 ```
 
-> **Ini bukan auth production.** Siapa pun yang tahu token ini bisa memakainya. Token hanya aktif saat `APP_ENV=development`. Di mode lain, endpoint pesanan dan session selalu menjawab 401.
+> **Ini bukan auth production.** Siapa pun yang tahu token ini bisa memakainya. Token hanya aktif saat `APP_ENV=development`. Di mode lain, token `dev:*` selalu ditolak dengan 401.
 
 ## Menjalankan Test
 

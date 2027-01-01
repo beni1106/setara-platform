@@ -1,20 +1,35 @@
 //! Integration test terhadap PostgreSQL sungguhan. Butuh `DATABASE_URL`.
 //! `sqlx::test` membuat database terpisah untuk tiap test dan menjalankan migration.
 
+use std::{
+    sync::{Arc, Mutex, atomic::AtomicU32, atomic::Ordering},
+    time::{Duration, Instant},
+};
+
 use axum::{
     Router,
     body::{Body, to_bytes},
-    http::{Request, StatusCode},
+    http::{HeaderMap, Request, StatusCode},
 };
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tower::ServiceExt;
 
-use crate::{routes::create_router, state::AppState};
+use crate::{
+    credentials::{AuthSettings, RateLimiter, SecretHash},
+    routes::create_router,
+    state::AppState,
+};
 
 const LATTE: &str = "10000000-0000-4000-8000-000000000002";
+const ACCESS_CODE: &str = "test-cashier-code";
+const AGENT_TOKEN: &str = "test-agent-token-0123456789abcdef";
 
 async fn app(pool: &PgPool) -> Router {
+    app_with(pool, true).await
+}
+
+async fn app_with(pool: &PgPool, dev_enabled: bool) -> Router {
     for seed in [
         include_str!("../../../infrastructure/docker/seeds/dev_products.sql"),
         include_str!("../../../infrastructure/docker/seeds/dev_users.sql"),
@@ -24,7 +39,7 @@ async fn app(pool: &PgPool) -> Router {
 
     let state = AppState {
         db: pool.clone(),
-        dev_auth_enabled: true,
+        auth: Arc::new(AuthSettings::new(dev_enabled, ACCESS_CODE, AGENT_TOKEN).unwrap()),
     };
     create_router(state, "http://localhost:3000").unwrap()
 }
@@ -1212,4 +1227,584 @@ async fn closed_session_without_cashier_is_private_to_customer(pool: PgPool) {
     let response = ticket(&app, &order, "customer").await;
     assert_error(&response, StatusCode::NOT_FOUND, "TICKET_NOT_FOUND");
     assert_eq!(get(&app, &loose, "barista").await.0, StatusCode::OK);
+}
+
+// ---------------------------------------------------------
+// Auth: tamu, kasir, dan token agent
+// ---------------------------------------------------------
+
+/// Seperti `send`, tetapi token ditulis lengkap dan header respons ikut dikembalikan.
+async fn call(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+    key: &str,
+    body: Value,
+) -> (StatusCode, HeaderMap, Value) {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("idempotency-key", key)
+        .header("content-type", "application/json");
+    if let Some(token) = token {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
+    let request = request.body(Body::from(body.to_string())).unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let (status, headers) = (response.status(), response.headers().clone());
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, headers, body)
+}
+
+async fn status_of(app: &Router, uri: &str, token: &str) -> StatusCode {
+    call(app, "GET", uri, Some(token), "", Value::Null).await.0
+}
+
+async fn guest(app: &Router) -> String {
+    let (status, headers, body) =
+        call(app, "POST", "/api/v1/auth/guest", None, "", Value::Null).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(headers["cache-control"], "no-store");
+    assert_eq!(body["data"]["role"], "customer");
+    assert_eq!(body["data"]["token_type"], "Bearer");
+    body["data"]["token"].as_str().unwrap().to_owned()
+}
+
+async fn login(app: &Router, code: &str) -> (StatusCode, HeaderMap, Value) {
+    let body = json!({ "access_code": code });
+    call(app, "POST", "/api/v1/auth/cashier", None, "", body).await
+}
+
+async fn cashier(app: &Router) -> String {
+    let (status, headers, body) = login(app, ACCESS_CODE).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(headers["cache-control"], "no-store");
+    assert_eq!(body["data"]["role"], "barista");
+    body["data"]["token"].as_str().unwrap().to_owned()
+}
+
+/// Membuat session dengan token tertentu. Mengembalikan URI dan id session.
+async fn session_as(app: &Router, token: &str) -> (String, Value) {
+    let (status, _, body) = call(
+        app,
+        "POST",
+        "/api/v1/sessions",
+        Some(token),
+        "s",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["data"]["session_id"].clone();
+    (format!("/api/v1/sessions/{}", id.as_str().unwrap()), id)
+}
+
+#[sqlx::test]
+async fn guests_only_reach_their_own_data(pool: PgPool) {
+    let app = app_with(&pool, false).await;
+    let (first, second) = (guest(&app).await, guest(&app).await);
+    assert_ne!(first, second);
+
+    let (session, _) = session_as(&app, &first).await;
+    let (status, _, body) = call(&app, "POST", "/api/v1/orders", Some(&first), "o", items(1)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let order = format!(
+        "/api/v1/orders/{}",
+        body["data"]["order_id"].as_str().unwrap()
+    );
+
+    for uri in [&session, &order] {
+        assert_eq!(status_of(&app, uri, &first).await, StatusCode::OK);
+        assert_eq!(status_of(&app, uri, &second).await, StatusCode::NOT_FOUND);
+    }
+    let sessions = "/api/v1/sessions";
+    assert_eq!(
+        status_of(&app, sessions, &first).await,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[sqlx::test]
+async fn only_token_hashes_are_stored(pool: PgPool) {
+    let app = app_with(&pool, false).await;
+    for token in [guest(&app).await, cashier(&app).await] {
+        let (hashed, plain): (i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*) FILTER (WHERE token_hash = sha256(convert_to($1, 'UTF8'))),
+                    COUNT(*) FILTER (WHERE auth_tokens::text LIKE '%' || $1 || '%')
+             FROM auth_tokens",
+        )
+        .bind(&token)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((hashed, plain), (1, 0));
+    }
+
+    let hours: Vec<i32> = sqlx::query_scalar(
+        "SELECT (EXTRACT(EPOCH FROM expires_at - created_at) / 3600)::int
+         FROM auth_tokens ORDER BY 1",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(hours, [12, 24]);
+}
+
+#[sqlx::test]
+async fn expired_tokens_are_rejected_then_removed(pool: PgPool) {
+    let app = app_with(&pool, false).await;
+    let customer = guest(&app).await;
+    let (session, _) = session_as(&app, &customer).await;
+    let barista = cashier(&app).await;
+    assert_eq!(status_of(&app, &session, &barista).await, StatusCode::OK);
+
+    sqlx::query(
+        "UPDATE auth_tokens SET created_at = NOW() - INTERVAL '2 days',
+                                expires_at = NOW() - INTERVAL '1 second'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    for token in [&customer, &barista] {
+        assert_eq!(
+            status_of(&app, &session, token).await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(count(&pool, "auth_tokens").await, 2);
+
+    // Token baru membersihkan yang kedaluwarsa. Tamu baru tidak bisa membuka session lama.
+    let fresh = guest(&app).await;
+    assert_eq!(count(&pool, "auth_tokens").await, 1);
+    assert_eq!(
+        status_of(&app, &session, &fresh).await,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[sqlx::test]
+async fn invalid_tokens_are_rejected(pool: PgPool) {
+    let app = app_with(&pool, false).await;
+    let uri = "/api/v1/sessions";
+    let unknown = "0".repeat(64);
+
+    for token in ["", "x", &unknown, ACCESS_CODE, "system:agent"] {
+        assert_eq!(
+            status_of(&app, uri, token).await,
+            StatusCode::UNAUTHORIZED,
+            "{token}"
+        );
+    }
+    let (status, _, _) = call(&app, "GET", uri, None, "", Value::Null).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let request = Request::builder()
+        .uri(uri)
+        .header("authorization", format!("Basic {}", cashier(&app).await))
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[sqlx::test]
+async fn inactive_users_are_rejected(pool: PgPool) {
+    let app = app_with(&pool, false).await;
+    let customer = guest(&app).await;
+    let (session, _) = session_as(&app, &customer).await;
+    let barista = cashier(&app).await;
+
+    sqlx::query("UPDATE users SET is_active = FALSE")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    for token in [&customer, &barista, AGENT_TOKEN] {
+        assert_eq!(
+            status_of(&app, &session, token).await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    let (status, _, _) = login(&app, ACCESS_CODE).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[sqlx::test]
+async fn cashier_logs_in_with_access_code(pool: PgPool) {
+    let app = app_with(&pool, false).await;
+
+    let (status, _, body) = login(&app, "wrong-cashier-code").await;
+    assert_error(
+        &(status, body),
+        StatusCode::UNAUTHORIZED,
+        "INVALID_ACCESS_CODE",
+    );
+    assert_eq!(count(&pool, "auth_tokens").await, 0);
+
+    // Login ulang memakai akun yang sama, jadi session lama tetap terbaca.
+    let (session, _) = session_as(&app, &guest(&app).await).await;
+    let first = cashier(&app).await;
+    let messages = format!("{session}/messages");
+    let (status, _, body) = call(&app, "POST", &messages, Some(&first), "m", text("Halo")).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let second = cashier(&app).await;
+    assert_ne!(first, second);
+    assert_eq!(status_of(&app, &session, &second).await, StatusCode::OK);
+    assert_eq!(
+        status_of(&app, "/api/v1/sessions", &second).await,
+        StatusCode::OK
+    );
+}
+
+#[sqlx::test]
+async fn access_code_length_is_limited(pool: PgPool) {
+    let app = app_with(&pool, false).await;
+
+    // Ditolak sebelum dibandingkan, jadi tidak menghabiskan jatah percobaan.
+    for code in ["", "   ", &"x".repeat(201), &"é".repeat(201)] {
+        for _ in 0..3 {
+            let (status, _, body) = login(&app, code).await;
+            assert_error(
+                &(status, body),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "VALIDATION_ERROR",
+            );
+        }
+    }
+    for code in ["x".repeat(200), "é".repeat(200)] {
+        let (status, _, body) = login(&app, &code).await;
+        assert_error(
+            &(status, body),
+            StatusCode::UNAUTHORIZED,
+            "INVALID_ACCESS_CODE",
+        );
+    }
+
+    for body in [
+        json!({}),
+        json!({ "access_code": 1 }),
+        json!({ "access_code": ACCESS_CODE, "role": "admin" }),
+    ] {
+        let (status, _, body) = call(&app, "POST", "/api/v1/auth/cashier", None, "", body).await;
+        assert_error(&(status, body), StatusCode::BAD_REQUEST, "BAD_REQUEST");
+    }
+
+    // Spasi dan baris baru di ujung diabaikan, sama seperti di environment.
+    let (status, _, _) = login(&app, &format!("  {ACCESS_CODE}\n")).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[sqlx::test]
+async fn cashier_login_is_rate_limited(pool: PgPool) {
+    let app = app_with(&pool, false).await;
+    let token = cashier(&app).await;
+
+    for _ in 0..10 {
+        let (status, _, _) = login(&app, "wrong-cashier-code").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    // Kode yang benar pun ditolak. Token yang sudah ada tetap jalan.
+    let (status, headers, body) = login(&app, ACCESS_CODE).await;
+    assert_error(
+        &(status, body),
+        StatusCode::TOO_MANY_REQUESTS,
+        "TOO_MANY_ATTEMPTS",
+    );
+    let seconds: u64 = headers["retry-after"].to_str().unwrap().parse().unwrap();
+    assert!((1..=300).contains(&seconds), "{seconds}");
+    assert_eq!(
+        status_of(&app, "/api/v1/sessions", &token).await,
+        StatusCode::OK
+    );
+}
+
+#[sqlx::test]
+async fn guest_creation_is_rate_limited(pool: PgPool) {
+    let app = app_with(&pool, false).await;
+    for _ in 0..30 {
+        guest(&app).await;
+    }
+    let before = count(&pool, "users").await;
+    let (status, headers, body) =
+        call(&app, "POST", "/api/v1/auth/guest", None, "", Value::Null).await;
+    assert_error(
+        &(status, body),
+        StatusCode::TOO_MANY_REQUESTS,
+        "TOO_MANY_ATTEMPTS",
+    );
+    assert!(headers.contains_key("retry-after"));
+    assert_eq!(count(&pool, "users").await, before);
+}
+
+#[test]
+fn rate_limit_holds_under_concurrency_and_resets() {
+    let limiter = RateLimiter::new(10, Duration::from_secs(300));
+    let start = Instant::now();
+    let ran = AtomicU32::new(0);
+
+    std::thread::scope(|scope| {
+        for _ in 0..50 {
+            scope.spawn(|| {
+                let _ = limiter.attempt(start, || {
+                    ran.fetch_add(1, Ordering::SeqCst);
+                    false
+                });
+            });
+        }
+    });
+    assert_eq!(ran.load(Ordering::SeqCst), 10);
+
+    let almost = start + Duration::from_secs(299);
+    assert!(limiter.attempt(almost, || true).is_err());
+
+    // Setelah jendela habis, percobaan dibuka lagi. Yang berhasil tidak dihitung.
+    let later = start + Duration::from_secs(301);
+    for _ in 0..20 {
+        assert!(limiter.attempt(later, || true) == Ok(true));
+    }
+    assert!(limiter.attempt(later, || false) == Ok(false));
+}
+
+#[sqlx::test]
+async fn dev_tokens_only_work_in_development(pool: PgPool) {
+    let production = app_with(&pool, false).await;
+    let development = app_with(&pool, true).await;
+    let uri = "/api/v1/sessions";
+
+    for user in ["dev:customer", "dev:barista", "dev:agent"] {
+        assert_eq!(
+            status_of(&production, uri, user).await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(
+        status_of(&development, uri, "dev:barista").await,
+        StatusCode::OK
+    );
+
+    // Token baru juga jalan di development.
+    let (session, _) = session_as(&development, &guest(&development).await).await;
+    for token in [&cashier(&development).await, AGENT_TOKEN] {
+        assert_eq!(
+            status_of(&development, &session, token).await,
+            StatusCode::OK
+        );
+    }
+}
+
+#[sqlx::test]
+async fn empty_development_secrets_disable_login(pool: PgPool) {
+    let state = AppState {
+        db: pool.clone(),
+        auth: Arc::new(AuthSettings::new(true, "", " \n").unwrap()),
+    };
+    let app = create_router(state, "http://localhost:3000").unwrap();
+
+    let (status, _, body) = login(&app, ACCESS_CODE).await;
+    assert_error(
+        &(status, body),
+        StatusCode::UNAUTHORIZED,
+        "INVALID_ACCESS_CODE",
+    );
+    for token in ["", AGENT_TOKEN] {
+        assert_eq!(
+            status_of(&app, "/api/v1/sessions", token).await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+}
+
+#[test]
+fn auth_settings_reject_weak_secrets() {
+    let error = |dev, code: &str, token: &str| AuthSettings::new(dev, code, token).err();
+    let long = "x".repeat(201);
+    let spaced = format!("{} {}", "a".repeat(20), "b".repeat(20));
+
+    for (code, token, name) in [
+        ("", AGENT_TOKEN, "CASHIER_ACCESS_CODE"),
+        ("short-code1", AGENT_TOKEN, "CASHIER_ACCESS_CODE"),
+        (long.as_str(), AGENT_TOKEN, "CASHIER_ACCESS_CODE"),
+        (ACCESS_CODE, "", "AGENT_API_TOKEN"),
+        (ACCESS_CODE, "short-agent-token", "AGENT_API_TOKEN"),
+        (ACCESS_CODE, spaced.as_str(), "AGENT_API_TOKEN"),
+        (AGENT_TOKEN, AGENT_TOKEN, "must be different"),
+    ] {
+        let message = error(false, code, token).expect("harus ditolak");
+        assert!(message.contains(name), "{message}");
+        for secret in [code, token] {
+            assert!(secret.is_empty() || !message.contains(secret), "{message}");
+        }
+    }
+
+    assert!(error(false, ACCESS_CODE, AGENT_TOKEN).is_none());
+    // Di development boleh kosong, tetapi nilai yang diisi tetap diperiksa.
+    assert!(error(true, "", "").is_none());
+    assert!(error(true, "short", "").is_some());
+}
+
+#[test]
+fn auth_settings_trim_before_checking_length() {
+    let error = |code: &str, token: &str| AuthSettings::new(false, code, token).err();
+
+    // 11 dan 31 karakter tetap terlalu pendek walaupun ditambah spasi dan baris baru.
+    let code = format!("  {}\r\n  ", "c".repeat(11));
+    assert!(
+        error(&code, AGENT_TOKEN)
+            .unwrap()
+            .contains("CASHIER_ACCESS_CODE")
+    );
+    let token = format!("\n{}   \n", "t".repeat(31));
+    assert!(
+        error(ACCESS_CODE, &token)
+            .unwrap()
+            .contains("AGENT_API_TOKEN")
+    );
+    assert!(error(" \r\n\t ", AGENT_TOKEN).unwrap().contains("required"));
+
+    // Nilai yang sama tetap ketahuan walaupun spasinya berbeda.
+    assert!(error(&format!(" {AGENT_TOKEN}\n"), AGENT_TOKEN).is_some());
+
+    let padded = AuthSettings::new(
+        false,
+        &format!(" {ACCESS_CODE}\r\n"),
+        &format!("\t{AGENT_TOKEN}\n"),
+    )
+    .unwrap_or_else(|message| panic!("{message}"));
+    assert!(padded.cashier_code == Some(SecretHash::of(ACCESS_CODE)));
+    assert!(padded.agent_token == Some(SecretHash::of(AGENT_TOKEN)));
+}
+
+#[derive(Clone, Default)]
+struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[sqlx::test]
+async fn secrets_never_reach_logs_or_errors(pool: PgPool) {
+    let app = app_with(&pool, false).await;
+    let logs = LogBuffer::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(move || writer.clone())
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+
+    let wrong = "wrong-cashier-code";
+    let customer = guest(&app).await;
+    let barista = cashier(&app).await;
+    let (session, _) = session_as(&app, &customer).await;
+    let mut errors = login(&app, wrong).await.2.to_string();
+    for token in [&customer, &barista, AGENT_TOKEN, wrong] {
+        let uri = format!("{session}/close");
+        let (_, _, body) = call(&app, "POST", &uri, Some(token), "", Value::Null).await;
+        errors.push_str(&body.to_string());
+    }
+
+    // Kegagalan database juga tidak boleh mencetak token.
+    sqlx::query("DROP TABLE auth_tokens")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, _, body) = login(&app, ACCESS_CODE).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    errors.push_str(&body.to_string());
+    let (status, _, _) = call(&app, "GET", &session, Some(&customer), "", Value::Null).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    drop(guard);
+
+    let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        logs.contains("/api/v1/auth/cashier"),
+        "log tidak tertangkap"
+    );
+    assert!(logs.contains("Internal server error"));
+    for secret in [&customer, &barista, ACCESS_CODE, AGENT_TOKEN, wrong] {
+        assert!(!logs.contains(secret), "rahasia muncul di log");
+        assert!(!errors.contains(secret), "rahasia muncul di error");
+    }
+}
+
+#[sqlx::test]
+async fn full_flow_with_real_tokens_issues_ticket(pool: PgPool) {
+    let app = app_with(&pool, false).await;
+    let customer = guest(&app).await;
+    let stranger = guest(&app).await;
+    let barista = cashier(&app).await;
+    let (session, id) = session_as(&app, &customer).await;
+
+    // Pemeriksaan yang wajib dilakukan AI runtime sebelum memakai token agent.
+    assert_eq!(status_of(&app, &session, &customer).await, StatusCode::OK);
+    assert_eq!(
+        status_of(&app, &session, &stranger).await,
+        StatusCode::NOT_FOUND
+    );
+
+    let mut body = items(2);
+    body["session_id"] = id;
+    let (status, _, body) =
+        call(&app, "POST", "/api/v1/orders", Some(AGENT_TOKEN), "o", body).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let order = format!(
+        "/api/v1/orders/{}",
+        body["data"]["order_id"].as_str().unwrap()
+    );
+    let approvals = format!("{order}/approvals");
+
+    for decision in ["approved", "rejected"] {
+        let request = json!({
+            "order_version_id": body["data"]["order_version_id"], "decision": decision
+        });
+        let (status, _, _) = call(
+            &app,
+            "POST",
+            &approvals,
+            Some(AGENT_TOKEN),
+            decision,
+            request,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    let approve = json!({
+        "order_version_id": body["data"]["order_version_id"], "decision": "approved"
+    });
+    for token in [&customer, &barista] {
+        let (status, _, body) =
+            call(&app, "POST", &approvals, Some(token), "a", approve.clone()).await;
+        assert!(status.is_success(), "{body}");
+    }
+
+    let uri = format!("{order}/ticket");
+    for token in [&customer, &barista, AGENT_TOKEN] {
+        assert_eq!(status_of(&app, &uri, token).await, StatusCode::OK);
+    }
+    assert_eq!(
+        status_of(&app, &uri, &stranger).await,
+        StatusCode::NOT_FOUND
+    );
+
+    // Setelah session ditutup, agent kehilangan akses.
+    let close = format!("{session}/close");
+    let (status, _, _) = call(&app, "POST", &close, Some(&barista), "c", Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        status_of(&app, &session, AGENT_TOKEN).await,
+        StatusCode::NOT_FOUND
+    );
 }

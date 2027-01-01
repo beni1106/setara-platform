@@ -24,6 +24,7 @@
 | idempotency_keys | Duplicate request prevention |
 | sessions | One counter conversation between customer, cashier, and AI Agent |
 | session_messages | Append-only messages of a session |
+| auth_tokens | Hashed guest and cashier tokens with expiry |
 
 ## 3. Entity Relationship Diagram
 
@@ -49,6 +50,7 @@ erDiagram
     ORDER_VERSIONS ||--o| ORDER_TICKETS : confirms
 
     USERS ||--o{ IDEMPOTENCY_KEYS : owns
+    USERS ||--o{ AUTH_TOKENS : authenticates_with
 
     USERS ||--o{ SESSIONS : starts
     USERS |o--o{ SESSIONS : assigned_to
@@ -73,7 +75,8 @@ Stores application user identities.
 | created_at | TIMESTAMPTZ | NOT NULL |
 | updated_at | TIMESTAMPTZ | NOT NULL |
 
-Authentication provider integration will be determined separately.
+Each guest is a new `customer` row without personal data. Migration 0003 creates two service accounts:
+`system:cashier` (shared by all cashier logins) and `system:agent`. They contain no secrets.
 
 ### 4.2 products
 
@@ -307,6 +310,19 @@ Constraint:
 Messages are append-only. `seq` is assigned while the session row is locked, so polling by `seq`
 cannot skip a message.
 
+### 4.13 auth_tokens
+
+Stores guest and cashier login tokens. Added in migration 0003.
+
+| Column | Type | Constraint |
+|---|---|---|
+| token_hash | BYTEA | Primary Key, CHECK 32 bytes (SHA-256) |
+| user_id | UUID | FK users, ON DELETE CASCADE |
+| created_at | TIMESTAMPTZ | NOT NULL |
+| expires_at | TIMESTAMPTZ | NOT NULL, CHECK > created_at |
+
+The plain token is never stored. The role is read from users. Expired rows are removed whenever a new token is issued. The AI Agent token comes from the environment and is not stored here.
+
 ## 5. Database Constraints and Indexes
 
 Important constraints:
@@ -330,6 +346,7 @@ Recommended indexes:
 - order_events(order_id, created_at)
 - order_tickets(ticket_number)
 - sessions(created_at) WHERE status = 'open'
+- auth_tokens(expires_at)
 
 ## 6. Order State Machine
 

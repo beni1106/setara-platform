@@ -1,6 +1,7 @@
-//! Identitas sementara untuk development: `Authorization: Bearer dev:customer`.
-//! Token dicocokkan dengan `users.auth_subject`. Hanya aktif jika `APP_ENV=development`.
-//! Ganti isi extractor ini saat auth sungguhan sudah diputuskan.
+//! Identitas dari `Authorization: Bearer <token>`:
+//! - token AI Agent dari environment, dicocokkan lewat hash;
+//! - token tamu dan kasir dari tabel `auth_tokens`;
+//! - `dev:customer`, `dev:barista`, `dev:agent`, hanya jika `APP_ENV=development`.
 
 use axum::{
     extract::FromRequestParts,
@@ -8,7 +9,11 @@ use axum::{
 };
 use uuid::Uuid;
 
-use crate::{errors::ApiError, state::AppState};
+use crate::{credentials::SecretHash, errors::ApiError, state::AppState};
+
+/// Akun layanan yang dibuat oleh migration 0003.
+pub const CASHIER_SUBJECT: &str = "system:cashier";
+const AGENT_SUBJECT: &str = "system:agent";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -81,24 +86,42 @@ impl FromRequestParts<AppState> for Actor {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        if !state.dev_auth_enabled {
-            return Err(ApiError::Unauthorized);
-        }
-
-        let subject = parts
+        let token = parts
             .headers
             .get(header::AUTHORIZATION)
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.strip_prefix("Bearer "))
-            .filter(|subject| subject.starts_with("dev:"))
             .ok_or(ApiError::Unauthorized)?;
+        let hash = SecretHash::of(token);
 
-        let (id, role): (Uuid, String) =
-            sqlx::query_as("SELECT id, role FROM users WHERE auth_subject = $1 AND is_active")
-                .bind(subject)
-                .fetch_optional(&state.db)
-                .await?
-                .ok_or(ApiError::Unauthorized)?;
+        let subject = if state.auth.agent_token == Some(hash) {
+            Some(AGENT_SUBJECT)
+        } else if token.starts_with("dev:") {
+            if !state.auth.dev_enabled {
+                return Err(ApiError::Unauthorized);
+            }
+            Some(token)
+        } else {
+            None
+        };
+
+        let query = match subject {
+            Some(subject) => {
+                sqlx::query_as("SELECT id, role FROM users WHERE auth_subject = $1 AND is_active")
+                    .bind(subject)
+            }
+            None => sqlx::query_as(
+                "SELECT u.id, u.role
+                 FROM auth_tokens t JOIN users u ON u.id = t.user_id
+                 WHERE t.token_hash = $1 AND t.expires_at > NOW() AND u.is_active",
+            )
+            .bind(hash.as_bytes()),
+        };
+
+        let (id, role): (Uuid, String) = query
+            .fetch_optional(&state.db)
+            .await?
+            .ok_or(ApiError::Unauthorized)?;
 
         let role = match role.as_str() {
             "customer" => Role::Customer,

@@ -2,6 +2,7 @@ use utoipa::OpenApi;
 
 use crate::{
     dto::{
+        auth::{AuthTokenData, AuthTokenResponse, CashierLoginRequest},
         order::{
             ApprovalDecision, CreateApprovalData, CreateApprovalRequest, CreateApprovalResponse,
             CreateOrderData, CreateOrderItemRequest, CreateOrderRequest, CreateOrderResponse,
@@ -27,6 +28,8 @@ use crate::{
     paths(
         crate::handlers::health::health,
         crate::handlers::health::ready,
+        crate::handlers::auth::create_guest,
+        crate::handlers::auth::login_cashier,
         products::list_products,
         products::get_product,
         crate::handlers::orders::create_order,
@@ -44,6 +47,9 @@ use crate::{
         ErrorResponse,
         HealthResponse,
         ReadinessResponse,
+        CashierLoginRequest,
+        AuthTokenData,
+        AuthTokenResponse,
         ProductResponse,
         ProductListResponse,
         ProductDetailResponse,

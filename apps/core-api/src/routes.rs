@@ -9,7 +9,7 @@ use tower_http::{cors::CorsLayer, trace::TraceLayer};
 use utoipa::OpenApi;
 
 use crate::{
-    handlers::{approvals, health, orders, products, sessions},
+    handlers::{approvals, auth, health, orders, products, sessions},
     openapi::ApiDoc,
     state::AppState,
 };
@@ -37,11 +37,15 @@ pub fn create_router(
             header::CONTENT_TYPE,
             header::AUTHORIZATION,
             header::HeaderName::from_static("idempotency-key"),
-        ]);
+        ])
+        // Supaya frontend bisa membaca waktu tunggu dari respons 429.
+        .expose_headers([header::RETRY_AFTER]);
 
     let app = Router::new()
         .route("/health", get(health::health))
         .route("/ready", get(health::ready))
+        .route("/api/v1/auth/guest", post(auth::create_guest))
+        .route("/api/v1/auth/cashier", post(auth::login_cashier))
         .route("/api/v1/products", get(products::list_products))
         .route("/api/v1/products/{product_id}", get(products::get_product))
         .route("/api/v1/orders", post(orders::create_order))

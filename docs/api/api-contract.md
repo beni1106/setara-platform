@@ -19,6 +19,12 @@ API prefix:
 
 ## 3. Endpoints
 
+### Auth
+
+POST /api/v1/auth/guest
+
+POST /api/v1/auth/cashier
+
 ### Products
 
 GET /api/v1/products
@@ -59,7 +65,7 @@ POST /api/v1/sessions/{session_id}/close
 - Product prices are determined by Core API.
 - Quantity must be greater than zero.
 - User identity comes from authenticated context.
-- State-changing requests require Idempotency-Key.
+- State-changing requests require Idempotency-Key, except the auth endpoints.
 - AI Agent cannot directly access PostgreSQL.
 
 ## 5. Order Creation Example
@@ -97,6 +103,85 @@ Response:
   }
 }
 
+## Auth
+
+Semua endpoint order dan session memakai header `Authorization: Bearer <token>`. Token salah,
+kedaluwarsa, atau tidak ada: UNAUTHORIZED (401).
+
+| Role | Cara mendapat token | Masa berlaku |
+|---|---|---|
+| Customer (tamu) | POST /api/v1/auth/guest | 24 jam |
+| Kasir (`barista`) | POST /api/v1/auth/cashier | 12 jam |
+| AI Agent | `AGENT_API_TOKEN` dari environment server | Sampai nilainya diganti |
+
+Endpoint auth tidak memakai Idempotency-Key, karena isi respons idempotency disimpan di database
+dan token asli akan ikut tersimpan. Database hanya menyimpan hash token. Jika respons hilang,
+minta token baru.
+
+### Token tamu
+
+POST /api/v1/auth/guest (tanpa body). Setiap panggilan membuat customer baru. Response 201:
+
+{
+  "data": {
+    "token": "TOKEN_ACAK",
+    "token_type": "Bearer",
+    "role": "customer",
+    "expires_at": "2027-01-02T06:45:00Z"
+  }
+}
+
+### Token kasir
+
+POST /api/v1/auth/cashier
+
+{ "access_code": "KODE_KASIR" }
+
+Response 200 sama seperti token tamu, dengan `role` berisi `barista`. Semua login kasir memakai satu
+akun yang sama, jadi session lama tetap terbaca setelah login ulang.
+
+| Kondisi | Status | Kode |
+|---|---|---|
+| Body bukan JSON yang sesuai | 400 | BAD_REQUEST |
+| Kode salah | 401 | INVALID_ACCESS_CODE |
+| `access_code` kosong atau lebih dari 200 karakter | 422 | VALIDATION_ERROR |
+| Batas percobaan tercapai | 429 | TOO_MANY_ATTEMPTS |
+
+Batasnya 10 kode salah per 5 menit untuk login kasir, dan 30 tamu baru per menit. Batas ini berlaku
+untuk seluruh API, bukan per perangkat. Header `Retry-After` berisi jumlah detik sampai boleh mencoba
+lagi. Selama dibatasi, kode kasir yang benar pun ditolak, tetapi token yang sudah ada tetap jalan.
+
+### Aturan untuk frontend
+
+- Simpan token tamu dan pakai lagi selama belum kedaluwarsa. Jangan meminta tamu baru di setiap
+  halaman.
+- Jika halaman customer mendapat 401, minta token tamu baru lalu mulai session baru. Tamu baru adalah
+  customer lain, jadi **tidak bisa membuka session atau order lama**.
+- Jika halaman kasir mendapat 401 UNAUTHORIZED, minta kasir memasukkan kode lagi.
+- Saat memanggil AI runtime, kirim `session_id` beserta token customer.
+- `AGENT_API_TOKEN` **tidak boleh ada di frontend**: tidak di kode, tidak di variabel
+  `NEXT_PUBLIC_*`, dan tidak di respons ke browser.
+
+### Aturan untuk AI runtime
+
+Token agent bisa membuka semua session yang masih terbuka. Karena itu, setiap permintaan dari
+frontend **wajib** diperiksa dulu:
+
+1. Terima `session_id` dan token customer dari frontend.
+2. Panggil GET /api/v1/sessions/{session_id} dengan **token customer itu**, bukan token agent.
+3. Lanjut hanya jika hasilnya 200. Selain itu, tolak permintaannya.
+4. Setelah lolos, pakai `AGENT_API_TOKEN` dan hanya untuk `session_id` yang sama.
+
+Tanpa pemeriksaan ini, orang lain bisa memakai AI Agent untuk membuka session yang bukan miliknya.
+`session_id` harus berasal dari langkah 1, bukan dari isi percakapan atau hasil model.
+Token customer dan token agent tidak boleh masuk ke prompt atau log.
+
+### Token development
+
+`Bearer dev:customer`, `Bearer dev:barista`, dan `Bearer dev:agent` hanya aktif jika
+APP_ENV=development dan membutuhkan seed dev_users.sql. Jalankan API sekali sebelum seed, karena role
+agent dibuat oleh migration 0002.
+
 ## Order Revision (sementara, menunggu kesepakatan tim)
 
 POST /api/v1/orders/{order_id}/versions (header Idempotency-Key wajib)
@@ -119,9 +204,7 @@ Error body: { "code": "...", "message": "..." }. Kode: BAD_REQUEST (400), UNAUTH
 FORBIDDEN (403), ORDER_NOT_FOUND (404), VERSION_CONFLICT, ORDER_NOT_EDITABLE,
 PRODUCT_UNAVAILABLE, IDEMPOTENCY_KEY_REUSED (409), VALIDATION_ERROR, UNKNOWN_PRODUCT (422).
 
-Auth development: `Authorization: Bearer dev:customer`, `Bearer dev:barista`, atau `Bearer dev:agent`
-(hanya jika APP_ENV=development, perlu seed dev_users.sql). Seed agent membutuhkan migration 0002,
-jadi jalankan API sekali sebelum menjalankan seed.
+Cara mendapat token dijelaskan di bagian Auth.
 
 `session_id` pada Order Creation wajib untuk AI Agent dan opsional untuk customer. Order di dalam
 session selalu milik customer session itu, dan satu session maksimal punya satu order.
@@ -263,6 +346,7 @@ Supported HTTP status codes:
 - 404 Not Found
 - 409 Conflict
 - 422 Unprocessable Entity
+- 429 Too Many Requests
 - 500 Internal Server Error
 - 503 Service Unavailable
 
@@ -295,11 +379,15 @@ AI Runtime:
 - Never expose database credentials.
 - Never give AI Agent direct database access.
 - Use idempotency for transaction requests.
+- Never expose AGENT_API_TOKEN to the browser.
+- Never log access codes or tokens.
+- Serve the API over HTTPS outside local development.
 
 ## 10. Current Implementation Status
 
 Implemented:
 - GET /health, /ready, /api-docs/openapi.json
+- POST /api/v1/auth/guest, POST /api/v1/auth/cashier
 - GET /api/v1/products, /api/v1/products/{product_id}
 - POST /api/v1/orders
 - GET /api/v1/orders/{order_id}
@@ -312,6 +400,6 @@ Implemented:
 - POST /api/v1/sessions/{session_id}/close
 
 Planned:
-- Production authentication
+- Individual cashier accounts
 
 Status: Initial API contract draft.
