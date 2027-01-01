@@ -1,6 +1,6 @@
 use axum::{
     Json,
-    http::StatusCode,
+    http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 
@@ -34,6 +34,9 @@ pub enum ApiError {
     SessionNotFound,
     SessionClosed,
     SessionHasOrder,
+    InvalidAccessCode,
+    /// Jumlah detik sampai boleh mencoba lagi.
+    TooManyAttempts(u64),
 }
 
 impl ApiError {
@@ -51,6 +54,11 @@ impl From<sqlx::Error> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        let retry_after = match self {
+            Self::TooManyAttempts(seconds) => Some(seconds),
+            _ => None,
+        };
+
         let (status, code, message) = match self {
             Self::DatabaseUnavailable => (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -161,6 +169,18 @@ impl IntoResponse for ApiError {
                 "SESSION_HAS_ORDER",
                 "Session already has an order",
             ),
+
+            Self::InvalidAccessCode => (
+                StatusCode::UNAUTHORIZED,
+                "INVALID_ACCESS_CODE",
+                "Access code is incorrect",
+            ),
+
+            Self::TooManyAttempts(_) => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "TOO_MANY_ATTEMPTS",
+                "Too many attempts, try again later",
+            ),
         };
 
         let body = ErrorResponse {
@@ -168,6 +188,12 @@ impl IntoResponse for ApiError {
             message: message.into(),
         };
 
-        (status, Json(body)).into_response()
+        let mut response = (status, Json(body)).into_response();
+        if let Some(seconds) = retry_after {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+        }
+        response
     }
 }

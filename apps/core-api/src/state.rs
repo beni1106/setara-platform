@@ -1,7 +1,11 @@
+use std::sync::Arc;
+
 use sqlx::PgPool;
+
+use crate::credentials::AuthSettings;
 
 #[derive(Clone)]
 pub struct AppState {
     pub db: PgPool,
-    pub dev_auth_enabled: bool,
+    pub auth: Arc<AuthSettings>,
 }
