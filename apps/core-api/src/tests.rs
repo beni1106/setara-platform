@@ -546,6 +546,37 @@ async fn message_content_is_validated(pool: PgPool) {
 }
 
 #[sqlx::test]
+async fn queue_and_approval_flags_follow_current_version(pool: PgPool) {
+    let app = app(&pool).await;
+    let (session, id) = new_session(&app, "s").await;
+    let queue = "/api/v1/sessions?queue=true";
+    assert_eq!(get(&app, queue, "barista").await.1["data"], json!([]));
+    let (order, v1) = session_order(&app, &id, "agent").await;
+    assert_eq!(
+        get(&app, queue, "barista").await.1["data"][0]["session_id"],
+        id
+    );
+    decide(&app, &order, "customer", "c1", &v1, "approved").await;
+    let (_, before) = get(&app, &session, "barista").await;
+    assert_eq!(before["data"]["viewer_role"], "barista");
+    assert_eq!(before["data"]["order"]["customer_approved"], true);
+    assert_eq!(before["data"]["order"]["barista_approved"], false);
+
+    let uri = format!("{order}/versions");
+    let (_, revised) = post(&app, &uri, "agent", "r", revision(1, 2)).await;
+    let v2 = &revised["data"]["order_version_id"];
+    decide(&app, &order, "barista", "b", v2, "approved").await;
+    let (_, after) = get(&app, &session, "customer").await;
+    assert_eq!(after["data"]["viewer_role"], "customer");
+    assert_eq!(after["data"]["order"]["customer_approved"], false);
+    assert_eq!(after["data"]["order"]["barista_approved"], true);
+    decide(&app, &order, "customer", "c2", v2, "approved").await;
+    assert_eq!(get(&app, queue, "barista").await.1["data"], json!([]));
+    let (_, final_state) = get(&app, &session, "customer").await;
+    assert_eq!(final_state["data"]["order"]["status"], "confirmed");
+}
+
+#[sqlx::test]
 async fn clarification_keeps_order_status(pool: PgPool) {
     let app = app(&pool).await;
     let (session, id) = new_session(&app, "s").await;

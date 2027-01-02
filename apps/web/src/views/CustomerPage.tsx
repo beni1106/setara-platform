@@ -74,6 +74,8 @@ const SHORT_DEMO_LABELS = [
 ];
 
 interface CustomerPageProps {
+  sessionCode: string;
+  syncError: string | null;
   products: Product[];
   messages: SessionMessage[];
   draft: OrderDraft;
@@ -115,6 +117,8 @@ interface CustomerPageProps {
 }
 
 export function CustomerPage({
+  sessionCode,
+  syncError,
   products,
   messages,
   draft,
@@ -430,6 +434,11 @@ export function CustomerPage({
           >
             SETARA
           </button>
+          {sessionCode && (
+            <span className="rounded-lg border-2 border-ink bg-surface px-2 py-1 text-xs font-bold">
+              Sesi <strong aria-label="Kode sesi" className="font-mono">{sessionCode}</strong>
+            </span>
+          )}
 
           <div className="flex items-center gap-1.5 sm:gap-2">
             <button
@@ -483,6 +492,7 @@ export function CustomerPage({
       <TicketIssuedOverlay ticket={ticket} />
 
       <main className="flex w-full flex-1 flex-col px-4 sm:px-6 lg:px-8">
+        {syncError && <p role="alert" className="mx-auto py-2 text-sm font-bold text-status-err">{syncError}</p>}
         {apiError && (
           <div className="mx-auto w-full max-w-2xl pt-3">
             <ApiErrorBanner
@@ -596,7 +606,7 @@ export function CustomerPage({
               ) : ticket ? (
                 <div className="space-y-1 text-center">
                   <p className="font-display text-base font-extrabold text-ink">
-                    Pesanan disetujui! Tiket {ticket.ticketNumber} sudah terbit.
+                    Pesanan disetujui! Tiket <span className="wrap-anywhere">{ticket.ticketNumber}</span> sudah terbit.
                   </p>
                   <p className="text-xs font-semibold text-ink">
                     Tunjukkan ringkasan tiket di bawah saat dipanggil kasir.
@@ -806,7 +816,7 @@ export function CustomerPage({
                     <ShoppingBag className="h-4 w-4 shrink-0 lg:h-[18px] lg:w-[18px]" strokeWidth={2.4} aria-hidden="true" />
                     <span>
                       {ticket
-                        ? `Tiket ${ticket.ticketNumber}`
+                        ? 'Lihat Tiket'
                         : `Ringkasan (${totalItemCount})`}
                     </span>
                     <ArrowDown className="h-4 w-4 shrink-0" strokeWidth={2.5} aria-hidden="true" />
@@ -852,7 +862,7 @@ export function CustomerPage({
                 <h2 className="font-display text-base font-extrabold text-ink">
                   {ticket ? 'Tiket Pesanan Anda' : 'Ringkasan Pesanan Anda'}
                 </h2>
-                <span className="font-mono text-xs font-bold text-ink-secondary tabular-nums">
+                <span className="font-mono text-xs font-bold text-ink-secondary tabular-nums wrap-anywhere">
                   {draft.orderNumber} · v{draft.version}
                 </span>
               </div>
@@ -949,7 +959,7 @@ export function CustomerPage({
             ) : (
               <AlertTriangle className="h-4 w-4 shrink-0" strokeWidth={2.5} aria-hidden="true" />
             )}
-            <span className="flex-1">{toast.text}</span>
+            <span className="flex-1 wrap-anywhere">{toast.text}</span>
             <button
               type="button"
               onClick={onDismissToast}

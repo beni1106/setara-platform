@@ -218,10 +218,17 @@ pub async fn create_session(
     Ok((StatusCode::CREATED, Json(response)))
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct ListQuery {
+    #[serde(default)]
+    queue: bool,
+}
+
 /// List open sessions that are unassigned or assigned to the calling cashier.
 #[utoipa::path(
     get,
     path = "/api/v1/sessions",
+    params(("queue" = Option<bool>, Query, description = "Newest active sessions awaiting service")),
     responses(
         (status = 200, body = SessionListResponse),
         (status = 401, body = ErrorResponse),
@@ -231,6 +238,7 @@ pub async fn create_session(
 pub async fn list_sessions(
     State(state): State<AppState>,
     actor: Actor,
+    Query(query): Query<ListQuery>,
 ) -> Result<Json<SessionListResponse>, ApiError> {
     if actor.role != Role::Cashier {
         return Err(ApiError::Forbidden);
@@ -239,9 +247,15 @@ pub async fn list_sessions(
     // Nama tabel ditulis lengkap agar urutan memakai timestamp asli, bukan teks hasil format.
     let rows: Vec<SessionRow> = sqlx::query_as(select_session!(
         "WHERE status = 'open' AND (barista_id IS NULL OR barista_id = $1)
-         ORDER BY sessions.created_at, id LIMIT 100"
+         AND (NOT $2 OR (
+             (last_message_seq > 0 OR EXISTS (SELECT 1 FROM orders WHERE session_id = sessions.id))
+             AND NOT EXISTS (SELECT 1 FROM orders WHERE session_id = sessions.id
+                             AND status NOT IN ('draft', 'needs_clarification', 'pending_approval'))
+         ))
+         ORDER BY CASE WHEN $2 THEN sessions.created_at END DESC, sessions.created_at, id LIMIT 100"
     ))
     .bind(actor.id)
+    .bind(query.queue)
     .fetch_all(&state.db)
     .await?;
 
@@ -295,8 +309,12 @@ pub async fn get_session(
         return Err(ApiError::SessionNotFound);
     }
 
-    let order: Option<(Uuid, Uuid, i32, String, i64)> = sqlx::query_as(
-        "SELECT o.id, v.id, v.version_number, o.status, v.total_amount_idr
+    let order: Option<(Uuid, Uuid, i32, String, i64, bool, bool)> = sqlx::query_as(
+        "SELECT o.id, v.id, v.version_number, o.status, v.total_amount_idr,
+                EXISTS (SELECT 1 FROM order_approvals WHERE order_version_id = v.id
+                        AND approver_role = 'customer' AND decision = 'approved'),
+                EXISTS (SELECT 1 FROM order_approvals WHERE order_version_id = v.id
+                        AND approver_role = 'barista' AND decision = 'approved')
          FROM orders o
          JOIN order_versions v ON v.id = o.current_version_id
          WHERE o.session_id = $1",
@@ -319,13 +337,15 @@ pub async fn get_session(
 
     let order = order
         .map(
-            |(order_id, order_version_id, version_number, status, total)| {
+            |(order_id, order_version_id, version_number, status, total, customer, barista)| {
                 Ok::<_, ApiError>(SessionOrderSummary {
                     order_id,
                     order_version_id,
                     version_number,
                     status: OrderStatus::from_db(&status)?,
                     total_amount_idr: total,
+                    customer_approved: customer,
+                    barista_approved: barista,
                 })
             },
         )
@@ -351,6 +371,7 @@ pub async fn get_session(
     Ok(Json(SessionDetailResponse {
         data: SessionDetailData {
             session: session.into_data()?,
+            viewer_role: actor.role.as_db().to_owned(),
             order,
             messages,
         },

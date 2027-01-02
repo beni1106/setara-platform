@@ -9,17 +9,23 @@ import {
   Product,
   RevisionChange,
   SelectedModifier,
+  SessionMessage,
   SetaraServiceAdapter,
   SetaraSessionSnapshot,
 } from '../types/setara';
 import { createIdempotencyKey } from '../utils/format';
-import { buildAuthHeaders, type SetaraAuthRole } from './setaraAuth';
-import { createFreshSyncedState } from './setaraSyncStore';
+import { buildAuthHeaders, ensureGuestToken, type SetaraAuthRole } from './setaraAuth';
+import { appendTicketToHistory, createFreshSyncedState, type SyncedSetaraState } from './setaraSyncStore';
 
 export interface LiveAdapterConfig {
   coreApiBaseUrl: string;
-  agentApiBaseUrl: string;
   timeoutMs?: number;
+}
+
+interface AgentTurnResult {
+  action: 'draft_created' | 'draft_revised' | 'draft_unchanged' | 'clarification' | 'reply' | 'already_answered';
+  order?: CoreOrderSummary;
+  message?: CoreSessionMessagePayload;
 }
 
 interface ApiEnvelope<T> {
@@ -130,7 +136,7 @@ function buildCustomizationMap(
   return result;
 }
 
-function mapOrderItemsForCoreRequest(items: OrderItem[]) {
+function mapOrderItemsForCoreRequest({ items, fulfillment }: OrderDraft) {
   return items
     .filter((item) => item.status !== 'unavailable' && item.quantity > 0)
     .map((item) => ({
@@ -139,10 +145,12 @@ function mapOrderItemsForCoreRequest(items: OrderItem[]) {
         : {}),
       product_id: item.productId,
       quantity: item.quantity,
-      ...(item.selectedModifiers.length > 0
-        ? { customization: buildCustomizationMap(item.selectedModifiers) }
-        : {}),
-      ...(item.note ? { note: item.note } : {}),
+      // Core versions accept customization per item, with no order-level service field.
+      customization: {
+        ...buildCustomizationMap(item.selectedModifiers),
+        ...(item.note ? { note: item.note } : {}),
+        ...(fulfillment !== 'unset' ? { fulfillment_type: fulfillment } : {}),
+      },
     }));
 }
 
@@ -179,7 +187,7 @@ function normalizeProduct(raw: Record<string, unknown>): Product {
 /**
  * Adapter untuk menyambungkan frontend SETARA ke:
  * - Rust Core API (`NEXT_PUBLIC_CORE_API_URL`, default `http://localhost:8081`)
- * - Node.js AI Agent Runtime (`NEXT_PUBLIC_AGENT_API_URL`, default `http://localhost:3001`)
+ * - Node.js AI Agent Runtime melalui route server Next.js
  *
  * Seluruh header `Authorization: Bearer` diambil terpusat dari `setaraAuth.ts`
  * dan setiap request mutasi (`POST`) otomatis menyertakan `Idempotency-Key`.
@@ -188,15 +196,16 @@ export function createLiveSetaraAdapter(
   config: LiveAdapterConfig
 ): SetaraServiceAdapter {
   const coreUrl = config.coreApiBaseUrl.replace(/\/+$/, '');
-  const agentUrl = config.agentApiBaseUrl.replace(/\/+$/, '');
   const timeoutMs = config.timeoutMs ?? 12000;
   let cachedProducts: Product[] = [];
+  let pendingMessage: { sessionId: string; text: string; key: string } | null = null;
 
   async function requestJson<T>(
     url: string,
     options: RequestInit = {},
     authRole: SetaraAuthRole = 'customer',
-    requireIdempotency = false
+    requireIdempotency = false,
+    timeout = timeoutMs
   ): Promise<T> {
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       throw new Error(
@@ -205,7 +214,7 @@ export function createLiveSetaraAdapter(
     }
 
     const controller = new AbortController();
-    const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
+    const timer = globalThis.setTimeout(() => controller.abort(), timeout);
 
     const method = (options.method ?? 'GET').toUpperCase();
     const extraHeaders: Record<string, string> = {};
@@ -336,38 +345,44 @@ export function createLiveSetaraAdapter(
     };
   }
 
-  function mergeCoreOrderSummary(
-    baseDraft: OrderDraft,
-    summary: CoreOrderSummary,
-    actor: 'customer' | 'cashier' | 'agent',
-    revisionNote?: string
-  ): OrderDraft {
-    const versionChanged = summary.version_number !== baseDraft.version;
+  async function approve(draft: OrderDraft, role: SetaraAuthRole, key: string): Promise<ApprovalResult> {
+    if (!draft.orderVersionId) throw new Error('Tunggu hingga draft tersimpan.');
+    const approval = await requestJson<CoreApprovalPayload>(
+      `${coreUrl}/api/v1/orders/${encodeURIComponent(draft.orderId)}/approvals`,
+      {
+        method: 'POST',
+        headers: { 'Idempotency-Key': key },
+        body: JSON.stringify({ order_version_id: draft.orderVersionId, decision: 'approved' }),
+      },
+      role
+    );
+    const confirmed = approval.order_status === 'confirmed';
+    const ticket = confirmed
+      ? mapTicket(draft, await createSessionApiClient(coreUrl).getTicket(draft.orderId, role))
+      : null;
+    const customer = confirmed || role === 'customer' ? draft.version : draft.customerApprovedVersion;
     return {
-      ...baseDraft,
-      orderId: summary.order_id || baseDraft.orderId,
-      orderVersionId: summary.order_version_id || baseDraft.orderVersionId,
-      orderNumber: summary.order_number || baseDraft.orderNumber,
-      version: summary.version_number ?? baseDraft.version,
-      fulfillment: summary.fulfillment_type ?? baseDraft.fulfillment,
-      subtotal: summary.total_amount_idr ?? baseDraft.subtotal,
-      status: mapCoreOrderStatus(summary.status, summary.customer_approved),
-      customerApprovedVersion: summary.customer_approved
-        ? summary.version_number
-        : versionChanged
-        ? null
-        : baseDraft.customerApprovedVersion,
-      cashierApprovedVersion: summary.barista_approved
-        ? summary.version_number
-        : versionChanged
-        ? null
-        : baseDraft.cashierApprovedVersion,
-      lastRevisionBy: versionChanged ? actor : baseDraft.lastRevisionBy,
-      lastRevisionNote: versionChanged
-        ? revisionNote ?? baseDraft.lastRevisionNote
-        : baseDraft.lastRevisionNote,
-      updatedAt: new Date().toISOString(),
+      draft: {
+        ...draft,
+        customerApprovedVersion: customer,
+        cashierApprovedVersion: confirmed || role === 'barista' ? draft.version : draft.cashierApprovedVersion,
+        status: mapCoreOrderStatus(approval.order_status, customer === draft.version),
+        updatedAt: new Date().toISOString(),
+      },
+      ticket,
+      deduplicated: false,
+      idempotencyKey: key,
     };
+  }
+
+  async function ensureSession(sessionId: string) {
+    await ensureGuestToken(coreUrl);
+    if (!sessionId.startsWith('ses')) return sessionId;
+    const session = await requestJson<CoreSessionPayload>(`${coreUrl}/api/v1/sessions`, {
+      method: 'POST',
+      headers: { 'Idempotency-Key': `web-session-${sessionId}` },
+    });
+    return session.session_id;
   }
 
   return {
@@ -413,44 +428,78 @@ export function createLiveSetaraAdapter(
       inputMode,
       currentDraft,
     }): Promise<CustomerInputResult> {
-      // Sesuai kesepakatan backend & AI Runtime:
-      // Frontend mengirim session_id + Authorization: Bearer <customer_token>
-      return requestJson<CustomerInputResult>(
-        `${agentUrl}/api/v1/sessions/${encodeURIComponent(sessionId)}/messages`,
+      const coreSessionId = await ensureSession(sessionId);
+      const sessionUrl = `${coreUrl}/api/v1/sessions/${encodeURIComponent(coreSessionId)}`;
+      if (pendingMessage?.sessionId !== coreSessionId || pendingMessage.text !== rawText) {
+        // randomUUID is unavailable on HTTP origins other than localhost.
+        const key = crypto.getRandomValues(new Uint32Array(4)).join('-');
+        pendingMessage = { sessionId: coreSessionId, text: rawText, key };
+      }
+      const customer = await requestJson<CoreSessionMessagePayload>(`${sessionUrl}/messages`, {
+        method: 'POST',
+        headers: { 'Idempotency-Key': pendingMessage.key },
+        body: JSON.stringify({ type: 'text', body: rawText }),
+      });
+      const result = await requestJson<AgentTurnResult>(
+        '/api/agent/turns',
         {
           method: 'POST',
           body: JSON.stringify({
-            session_id: sessionId,
-            text: rawText,
-            input_mode: inputMode,
-            order_id: currentDraft.orderId,
-            expected_version: currentDraft.version,
+            session_id: coreSessionId,
+            message_id: customer.message_id,
+            base_version: currentDraft.orderVersionId ? currentDraft.version : null,
           }),
         },
         'customer',
-        true
+        false,
+        180000
       );
+      let draft = currentDraft;
+      if (result.order) {
+        const order = await requestJson<CoreOrderSummary>(
+          `${coreUrl}/api/v1/orders/${encodeURIComponent(result.order.order_id)}`
+        );
+        draft = hydrateDraft(currentDraft, order, cachedProducts, 'agent');
+      }
+      const reply = result.message;
+      const agentMessage: SessionMessage = {
+        id: reply?.message_id ?? `draft-${customer.message_id}`,
+        role: 'agent',
+        inputMode: 'text',
+        content: reply?.body ?? 'Draft pesanan siap ditinjau.',
+        timestamp: reply?.created_at ?? draft.updatedAt,
+        highlightType: reply?.type === 'clarification' ? 'warning' : 'info',
+      };
+      pendingMessage = null;
+      const versionIncremented = result.action === 'draft_revised';
+      return {
+        sessionId: coreSessionId,
+        customerMessage: {
+          id: customer.message_id,
+          role: 'customer',
+          inputMode,
+          content: customer.body,
+          timestamp: customer.created_at,
+        },
+        agentMessage,
+        draft,
+        clarificationCount: reply?.type === 'clarification' ? 1 : 0,
+        versionIncremented,
+        previousApprovalInvalidated: versionIncremented &&
+          (currentDraft.customerApprovedVersion !== null || currentDraft.cashierApprovedVersion !== null),
+      };
     },
 
     async reviseDraft({
-      draft,
-      expectedVersion,
-      changes,
-      actor,
-      revisionNote,
-    }: {
-      draft: OrderDraft;
-      expectedVersion: number;
-      changes: RevisionChange[];
-      actor: 'customer' | 'cashier';
-      revisionNote?: string;
+      draft, expectedVersion, changes, actor, revisionNote, sessionId,
     }): Promise<DraftRevisionResult> {
       const role: SetaraAuthRole = actor === 'cashier' ? 'barista' : 'customer';
       const nextLocalDraft = applyLocalChangesToDraft(draft, changes);
-      const fullItems = mapOrderItemsForCoreRequest(nextLocalDraft.items);
+      const fullItems = mapOrderItemsForCoreRequest(nextLocalDraft);
 
       const isNewDraftOrder =
-        !draft.orderVersionId && draft.orderId.startsWith('ord_');
+        !draft.orderVersionId;
+      const id = isNewDraftOrder && sessionId ? await ensureSession(sessionId) : sessionId;
 
       const summary = isNewDraftOrder
         ? await requestJson<CoreOrderSummary>(
@@ -459,9 +508,7 @@ export function createLiveSetaraAdapter(
               method: 'POST',
               body: JSON.stringify({
                 items: fullItems,
-                ...(nextLocalDraft.fulfillment !== 'unset'
-                  ? { fulfillment_type: nextLocalDraft.fulfillment }
-                  : {}),
+                session_id: id,
               }),
             },
             role,
@@ -474,9 +521,6 @@ export function createLiveSetaraAdapter(
               body: JSON.stringify({
                 expected_version: expectedVersion,
                 items: fullItems,
-                ...(nextLocalDraft.fulfillment !== 'unset'
-                  ? { fulfillment_type: nextLocalDraft.fulfillment }
-                  : {}),
                 ...(revisionNote ? { change_summary: revisionNote } : {}),
               }),
             },
@@ -484,12 +528,10 @@ export function createLiveSetaraAdapter(
             true
           );
 
-      const updatedDraft = mergeCoreOrderSummary(
-        nextLocalDraft,
-        summary,
-        actor,
-        revisionNote
+      const detail = await requestJson<CoreOrderSummary>(
+        `${coreUrl}/api/v1/orders/${summary.order_id}`, {}, role
       );
+      const updatedDraft = hydrateDraft(nextLocalDraft, detail, cachedProducts, actor, revisionNote);
 
       const previousApprovalInvalidated =
         updatedDraft.version !== draft.version &&
@@ -497,115 +539,19 @@ export function createLiveSetaraAdapter(
           draft.cashierApprovedVersion !== null);
 
       return {
+        sessionId: id,
         draft: updatedDraft,
         versionIncremented: updatedDraft.version !== draft.version,
         previousApprovalInvalidated,
       };
     },
 
-    async confirmByCustomer({ draft, idempotencyKey }): Promise<ApprovalResult> {
-      const approval = await requestJson<CoreApprovalPayload>(
-        `${coreUrl}/api/v1/orders/${encodeURIComponent(draft.orderId)}/approvals`,
-        {
-          method: 'POST',
-          headers: { 'Idempotency-Key': idempotencyKey },
-          body: JSON.stringify({
-            order_version_id: draft.orderVersionId ?? draft.orderId,
-            decision: 'approved',
-          }),
-        },
-        'customer'
-      );
-
-      let ticket: OrderTicket | null = null;
-      if (approval.order_status === 'confirmed') {
-        const ticketRes = await requestJson<CoreTicketPayload>(
-          `${coreUrl}/api/v1/orders/${encodeURIComponent(draft.orderId)}/ticket`,
-          {},
-          'customer'
-        );
-        ticket = {
-          ticketNumber: ticketRes.ticket_number,
-          orderId: ticketRes.order_id,
-          orderVersionId: ticketRes.order_version_id,
-          orderNumber: draft.orderNumber,
-          version: draft.version,
-          fulfillment: draft.fulfillment,
-          items: draft.items,
-          subtotal: draft.subtotal,
-          issuedAt: ticketRes.issued_at,
-        };
-      }
-
-      const updatedDraft: OrderDraft = {
-        ...draft,
-        orderVersionId: approval.order_version_id || draft.orderVersionId,
-        customerApprovedVersion: draft.version,
-        status:
-          approval.order_status === 'confirmed'
-            ? 'approved'
-            : 'customer_approved',
-        updatedAt: new Date().toISOString(),
-      };
-
-      return {
-        draft: updatedDraft,
-        ticket,
-        deduplicated: false,
-        idempotencyKey,
-      };
+    async confirmByCustomer({ draft, idempotencyKey }) {
+      return approve(draft, 'customer', idempotencyKey);
     },
 
-    async approveByCashierSimulation({ draft }): Promise<ApprovalResult> {
-      const idempotencyKey = `idem-${draft.orderId}-v${draft.version}-barista`;
-      const approval = await requestJson<CoreApprovalPayload>(
-        `${coreUrl}/api/v1/orders/${encodeURIComponent(draft.orderId)}/approvals`,
-        {
-          method: 'POST',
-          headers: { 'Idempotency-Key': idempotencyKey },
-          body: JSON.stringify({
-            order_version_id: draft.orderVersionId ?? draft.orderId,
-            decision: 'approved',
-          }),
-        },
-        'barista'
-      );
-
-      let ticket: OrderTicket | null = null;
-      if (approval.order_status === 'confirmed') {
-        const ticketRes = await requestJson<CoreTicketPayload>(
-          `${coreUrl}/api/v1/orders/${encodeURIComponent(draft.orderId)}/ticket`,
-          {},
-          'barista'
-        );
-        ticket = {
-          ticketNumber: ticketRes.ticket_number,
-          orderId: ticketRes.order_id,
-          orderVersionId: ticketRes.order_version_id,
-          orderNumber: draft.orderNumber,
-          version: draft.version,
-          fulfillment: draft.fulfillment,
-          items: draft.items,
-          subtotal: draft.subtotal,
-          issuedAt: ticketRes.issued_at,
-        };
-      }
-
-      const updatedDraft: OrderDraft = {
-        ...draft,
-        orderVersionId: approval.order_version_id || draft.orderVersionId,
-        cashierApprovedVersion: draft.version,
-        status:
-          approval.order_status === 'confirmed' ? 'approved' : draft.status,
-        updatedAt: new Date().toISOString(),
-      };
-
-      return {
-        draft: updatedDraft,
-        ticket,
-        deduplicated: false,
-        idempotencyKey,
-      };
+    async approveByCashierSimulation({ draft }) {
+      return approve(draft, 'barista', `idem-${draft.orderId}-v${draft.version}-barista`);
     },
 
     setProductAvailability(productId: string, available: boolean): Product[] {
@@ -621,6 +567,8 @@ export function createLiveSetaraAdapter(
   };
 }
 
+export class SessionUnavailableError extends Error {}
+
 /**
  * Helper endpoint Session sesuai docs/api/api-contract.md untuk polling & siklus hidup session.
  */
@@ -634,6 +582,8 @@ export function createSessionApiClient(coreApiBaseUrl: string) {
     withIdempotency = false
   ): Promise<T> {
     const res = await fetch(`${coreUrl}${path}`, {
+      cache: 'no-store',
+      signal: AbortSignal.timeout(12000),
       ...options,
       headers: {
         'Content-Type': 'application/json',
@@ -645,6 +595,9 @@ export function createSessionApiClient(coreApiBaseUrl: string) {
       },
     });
     if (!res.ok) {
+      if (res.status === 404 && /^\/api\/v1\/sessions\/[^/]+\?after=/.test(path)) {
+        throw new SessionUnavailableError('Sesi pelanggan sudah tidak tersedia.');
+      }
       throw new Error(`Permintaan session gagal (${res.status}).`);
     }
     const raw = (await res.json()) as ApiEnvelope<T> | T;
@@ -660,7 +613,11 @@ export function createSessionApiClient(coreApiBaseUrl: string) {
         true
       ),
     listOpenSessionsForBarista: () =>
-      callSession<CoreSessionPayload[]>('/api/v1/sessions', 'barista'),
+      callSession<CoreSessionPayload[]>('/api/v1/sessions?queue=true', 'barista'),
+    getOrder: (orderId: string, role: SetaraAuthRole) =>
+      callSession<CoreOrderSummary>(`/api/v1/orders/${encodeURIComponent(orderId)}`, role),
+    getTicket: (orderId: string, role: SetaraAuthRole) =>
+      callSession<CoreTicketPayload>(`/api/v1/orders/${encodeURIComponent(orderId)}/ticket`, role),
     pollSession: (sessionId: string, afterSeq = 0, role: SetaraAuthRole = 'customer') =>
       callSession<CoreSessionPollPayload>(
         `/api/v1/sessions/${encodeURIComponent(sessionId)}?after=${afterSeq}`,
@@ -684,5 +641,152 @@ export function createSessionApiClient(coreApiBaseUrl: string) {
         { method: 'POST' },
         true
       ),
+  };
+}
+
+function mergeCoreOrderSummary(
+  baseDraft: OrderDraft,
+  summary: CoreOrderSummary,
+  actor: 'customer' | 'cashier' | 'agent',
+  revisionNote?: string
+): OrderDraft {
+  const versionChanged = summary.order_version_id !== baseDraft.orderVersionId;
+  return {
+    ...baseDraft,
+    orderId: summary.order_id || baseDraft.orderId,
+    orderVersionId: summary.order_version_id || baseDraft.orderVersionId,
+    orderNumber: summary.order_number || baseDraft.orderNumber,
+    version: summary.version_number ?? baseDraft.version,
+    fulfillment: summary.fulfillment_type ?? baseDraft.fulfillment,
+    subtotal: summary.total_amount_idr ?? baseDraft.subtotal,
+    status: mapCoreOrderStatus(summary.status, summary.customer_approved),
+    customerApprovedVersion: summary.customer_approved
+      ? summary.version_number
+      : versionChanged
+      ? null
+      : baseDraft.customerApprovedVersion,
+    cashierApprovedVersion: summary.barista_approved
+      ? summary.version_number
+      : versionChanged
+      ? null
+      : baseDraft.cashierApprovedVersion,
+    lastRevisionBy: versionChanged ? actor : baseDraft.lastRevisionBy,
+    lastRevisionNote: versionChanged
+      ? revisionNote ?? baseDraft.lastRevisionNote
+      : baseDraft.lastRevisionNote,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function hydrateDraft(
+  base: OrderDraft, detail: CoreOrderSummary, products: Product[],
+  actor: 'agent' | 'cashier' | 'customer', note?: string
+): OrderDraft {
+  const items = detail.items ?? [];
+  const service = items[0]?.customization?.fulfillment_type;
+  return {
+    ...mergeCoreOrderSummary(base, detail, actor, note),
+    fulfillment: service === 'takeaway' || service === 'dine_in' ? service : 'unset',
+    items: items.map((item): OrderItem => {
+      const product = products.find(p => p.id === item.product_id);
+      const selectedModifiers = (product?.optionGroups ?? []).flatMap(group => {
+        const choice = group.choices.find(c => c.id === item.customization?.[group.id]);
+        return choice ? [{
+          groupId: group.id, groupLabel: group.label, choiceId: choice.id,
+          choiceLabel: choice.label, priceDelta: choice.priceDelta,
+        }] : [];
+      });
+      return {
+        itemId: item.order_item_id ?? item.product_id,
+        productId: item.product_id,
+        productName: item.product_name ?? 'Menu',
+        category: product?.category ?? 'coffee',
+        quantity: item.quantity,
+        unitBasePrice: item.unit_price_idr ?? 0,
+        lineTotal: item.line_total_idr ?? 0,
+        selectedModifiers,
+        missingGroupIds: [],
+        note: item.customization?.note,
+        status: 'confirmed',
+      };
+    }),
+  };
+}
+
+function mapTicket(draft: OrderDraft, data: CoreTicketPayload): OrderTicket {
+  if (data.order_id !== draft.orderId || data.order_version_id !== draft.orderVersionId) {
+    throw new Error('Tiket tidak cocok dengan versi pesanan.');
+  }
+  return {
+    ticketNumber: data.ticket_number,
+    orderId: data.order_id,
+    orderVersionId: data.order_version_id,
+    orderNumber: draft.orderNumber,
+    version: draft.version,
+    fulfillment: draft.fulfillment,
+    items: draft.items,
+    subtotal: draft.subtotal,
+    issuedAt: data.issued_at,
+  };
+}
+
+export function sessionCode(id: string) {
+  return id.startsWith('ses') ? '' : id.slice(0, 8).toUpperCase();
+}
+
+// The session summary is authoritative even when there are no new messages.
+// Fetch the immutable order detail only when the current version changes.
+export async function pollLiveState(
+  api: ReturnType<typeof createSessionApiClient>,
+  state: SyncedSetaraState,
+  role: SetaraAuthRole
+): Promise<SyncedSetaraState> {
+  const { session, order, messages } = await api.pollSession(state.sessionId, state.lastMessageSeq, role);
+  if (session.session_id !== state.sessionId) throw new Error('Sesi tidak cocok.');
+  if (session.status === 'closed' && order?.status !== 'confirmed') {
+    throw new SessionUnavailableError('Sesi pelanggan telah ditutup.');
+  }
+  let draft = state.draft;
+  let ticket = state.ticket;
+  let revisionAlert = state.revisionAlert;
+  if (order) {
+    const changed = order.order_version_id !== draft.orderVersionId;
+    if (changed) {
+      const detail = await api.getOrder(order.order_id, role);
+      // A concurrent write between GETs must never mix two versions.
+      if (detail.order_version_id !== order.order_version_id) return state;
+      if (draft.customerApprovedVersion !== null || draft.cashierApprovedVersion !== null) {
+        revisionAlert = 'Pesanan berubah ke v' + order.version_number + '. Silakan tinjau dan setujui ulang.';
+      }
+      draft = hydrateDraft(draft, detail, state.products, role === 'customer' ? 'cashier' : 'customer');
+    }
+    const customer = order.customer_approved ? draft.version : null;
+    const cashier = order.barista_approved ? draft.version : null;
+    const status = mapCoreOrderStatus(order.status, order.customer_approved);
+    if (draft.customerApprovedVersion !== customer || draft.cashierApprovedVersion !== cashier ||
+        draft.status !== status) {
+      draft = { ...draft, customerApprovedVersion: customer, cashierApprovedVersion: cashier, status };
+    }
+    if (order.status === 'confirmed' && !ticket) {
+      ticket = mapTicket(draft, await api.getTicket(order.order_id, role));
+      revisionAlert = null;
+    }
+  }
+  if (!messages.length && draft === state.draft && ticket === state.ticket) return state;
+  const seen = new Set(state.messages.map(m => m.id));
+  const incoming = messages.filter(m => !seen.has(m.message_id)).map((m): SessionMessage => ({
+    id: m.message_id,
+    role: m.sender_type === 'ai_agent' ? 'agent' : m.sender_type === 'barista' ? 'cashier' : 'customer',
+    content: m.body,
+    inputMode: 'text',
+    timestamp: m.created_at,
+    highlightType: m.type === 'clarification' ? 'warning' : undefined,
+  }));
+  return {
+    ...state, draft, ticket, revisionAlert,
+    messages: [...state.messages, ...incoming],
+    lastMessageSeq: messages.at(-1)?.seq ?? state.lastMessageSeq,
+    history: ticket ? appendTicketToHistory(state.history, ticket) : state.history,
+    updatedAt: new Date().toISOString(),
   };
 }

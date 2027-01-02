@@ -31,6 +31,7 @@ import {
 } from 'lucide-react';
 import { ApiErrorBanner, NetworkStatusBanner } from '../components/NetworkStatusBanner';
 import { MobileBottomNav } from '../components/MobileBottomNav';
+import { CashierSessionPicker } from '../components/CashierSessionPicker';
 import { OrderHistoryList } from '../components/OrderHistoryList';
 import { ProductImage } from '../components/ProductImage';
 import { TicketIssuedOverlay } from '../components/TicketIssuedOverlay';
@@ -52,6 +53,7 @@ import { cn, formatRupiah, formatTimeID } from '../utils/format';
 type CashierTab = 'queue' | 'stock' | 'history';
 
 interface CashierPageProps {
+  liveSession?: string;
   products: Product[];
   messages: SessionMessage[];
   draft: OrderDraft;
@@ -106,6 +108,7 @@ const QUICK_REPLY_PRESETS: Array<{ category: string; text: string }> = [
 ];
 
 export function CashierPage({
+  liveSession,
   products,
   messages,
   draft,
@@ -134,10 +137,11 @@ export function CashierPage({
   const [customReply, setCustomReply] = useState('');
   const [isTranscriptOpen, setIsTranscriptOpen] = useState(false);
   const isBottomNavHidden = useScrollDirection({ resetKey: activeTab });
+  const canReply = isOnline && !ticket && !isMutating && !isApproving && liveSession !== '';
 
   const handleSendCustom = () => {
     const trimmed = customReply.trim();
-    if (!trimmed || !isOnline) return;
+    if (!trimmed || !canReply) return;
     onSendQuickReply(trimmed);
     setCustomReply('');
   };
@@ -426,6 +430,7 @@ export function CashierPage({
         ) : (
           /* Efficient Stacked Deaf Cashier Command Layout (zero wasted side-by-side gaps) */
           <div className="mx-auto w-full max-w-3xl space-y-3.5">
+            {liveSession !== undefined && <CashierSessionPicker />}
             {/* 1. Compact Latest Customer Message Strip */}
             <section
               aria-label="Ringkasan maksud pelanggan terbaru"
@@ -472,7 +477,7 @@ export function CashierPage({
                     <CheckCircle2 className="h-5 w-5 shrink-0 text-ink" strokeWidth={2.6} aria-hidden="true" />
                     <div>
                       <h2 className="font-display text-sm font-extrabold text-ink sm:text-base">
-                        Tiket Siap Diproses · <span className="font-mono tabular-nums">{ticket.ticketNumber}</span>
+                        Tiket Siap Diproses · <span className="font-mono tabular-nums wrap-anywhere">{ticket.ticketNumber}</span>
                       </h2>
                       <p className="text-xs font-bold text-ink">
                         Disetujui kedua pihak pada v{ticket.version} · {ticket.fulfillment === 'dine_in' ? 'Di Tempat' : 'Bawa Pulang'}
@@ -530,7 +535,7 @@ export function CashierPage({
                     <h2 className="font-display text-base font-extrabold text-ink">
                       Kartu Pesanan
                     </h2>
-                    <span className="font-mono text-xs font-semibold text-ink-secondary tabular-nums">
+                    <span className="font-mono text-xs font-semibold text-ink-secondary tabular-nums wrap-anywhere">
                       {draft.orderNumber} · v{draft.version}
                     </span>
                   </div>
@@ -553,7 +558,7 @@ export function CashierPage({
                         Belum ada draft pesanan
                       </p>
                       <p className="text-xs text-ink-secondary">
-                        Pesanan dari <code className="font-mono">/pelanggan</code> akan muncul otomatis di sini.
+                        {liveSession === '' ? 'Pilih kode sesi pelanggan di atas.' : 'Menunggu draft pelanggan.'}
                       </p>
                     </div>
                   </div>
@@ -814,7 +819,7 @@ export function CashierPage({
                   <button
                     key={preset.category}
                     type="button"
-                    disabled={!isOnline}
+                    disabled={!canReply}
                     onClick={() => onSendQuickReply(preset.text)}
                     className="nb-btn-flat inline-flex min-h-[34px] shrink-0 items-center gap-1 rounded-lg bg-status-ok-bg px-2.5 py-1 text-xs font-extrabold text-ink whitespace-nowrap hover:bg-status-ok-solid disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
                   >
@@ -836,6 +841,7 @@ export function CashierPage({
                 </label>
                 <input
                   id="cashier-custom-reply"
+                  disabled={!canReply}
                   type="text"
                   value={customReply}
                   onChange={(e) => setCustomReply(e.target.value)}
@@ -848,7 +854,7 @@ export function CashierPage({
                 />
                 <button
                   type="submit"
-                  disabled={!isOnline || !customReply.trim()}
+                  disabled={!canReply || !customReply.trim()}
                   className="nb-btn inline-flex h-10 shrink-0 items-center gap-1.5 rounded-lg bg-accent px-3.5 text-xs font-extrabold text-ink disabled:bg-surface-subtle disabled:text-ink-muted cursor-pointer disabled:cursor-not-allowed"
                 >
                   {isOnline ? (
@@ -974,7 +980,7 @@ export function CashierPage({
             ) : (
               <AlertTriangle className="h-4 w-4 shrink-0" strokeWidth={2.5} aria-hidden="true" />
             )}
-            <span className="flex-1">{toast.text}</span>
+            <span className="flex-1 wrap-anywhere">{toast.text}</span>
             <button
               type="button"
               onClick={onDismissToast}

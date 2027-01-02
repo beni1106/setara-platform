@@ -6,25 +6,10 @@ Pesanan baru menjadi tiket setelah pelanggan dan kasir menyetujui versi pesanan 
 
 ## Status Fitur
 
-**Sudah jadi (Core API)**
-
-- Katalog produk
-- Pembuatan dan revisi pesanan, dengan harga yang selalu diambil dari database
-- Persetujuan pelanggan dan kasir, lalu pembuatan tiket
-- Session percakapan: pesan, klarifikasi, dan penutupan session
-- Role `ai_agent` beserta batas aksesnya
-- Auth untuk demo online: token tamu, kode akses kasir, dan token AI Agent
-- Auth khusus development (`dev:*`)
-
-**Sedang dikerjakan**
-
-- Kontrak API untuk revisi pesanan, persetujuan, dan session. Endpoint-nya sudah jalan, tetapi formatnya masih sementara dan menunggu kesepakatan tim.
-
-**Belum dikerjakan**
-
-- Frontend SETARA. `apps/web` masih halaman bawaan Next.js dan belum terhubung ke Core API.
-- AI runtime. Folder `apps/ai-runtime` belum ada.
-- Akun kasir perorangan. Saat ini semua kasir memakai satu kode akses dan satu akun.
+- Core API menyimpan katalog, percakapan, versi pesanan, persetujuan, dan tiket di PostgreSQL. Harga diambil dari katalog Core API.
+- AI Runtime memakai Qwen3 4B melalui Ollama. Alur lokal yang diuji mencakup pencarian katalog, klarifikasi jumlah, pembuatan draft, dan revisi melalui pesan.
+- Frontend pelanggan dan kasir memakai Core API untuk menyelaraskan sesi, versi draft, persetujuan, dan tiket. Tes Playwright menjalankan profil browser terpisah, simulasi putus koneksi, pemulihan setelah reload kasir, dan antrean dua pelanggan.
+- Pengujian dari HP fisik, uji model dengan contoh menu yang lebih beragam, dan integrasi OpenAI langsung masih tertunda. Akun kasir perorangan, sinkronisasi stok dan penetapan harga modifier masih perlu dikerjakan.
 
 ## Teknologi
 
@@ -54,6 +39,7 @@ apps/
     migrations/     Skema database
     src/            Kode API dan test
   web/              Frontend Next.js
+  ai-runtime/       Agent pesanan dengan Ollama atau OpenAI
 docs/
   api/              Kontrak API
   database/         ERD
@@ -153,7 +139,9 @@ docker compose -f infrastructure/docker/compose.yaml exec -T postgres psql -U se
 
 Seed aman dijalankan ulang, karena data yang sudah ada akan dilewati.
 
-### 6. Jalankan frontend
+### 6. Jalankan AI Runtime dan frontend
+
+Untuk alur pesanan langsung, ikuti [panduan AI Runtime](apps/ai-runtime/README.md) dan [panduan integrasi frontend](apps/web/README-INTEGRASI-CORE-API.md). Samakan token agent di Core API dan runtime. Frontend mendengarkan di port 3000, sedangkan runtime memakai port 3001.
 
 Di terminal baru, dari folder utama repo:
 

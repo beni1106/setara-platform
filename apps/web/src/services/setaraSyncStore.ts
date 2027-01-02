@@ -8,6 +8,7 @@ import {
 import { createId } from '../utils/format';
 
 export interface SyncedSetaraState {
+  lastMessageSeq?: number;
   sessionId: string;
   messages: SessionMessage[];
   draft: OrderDraft;

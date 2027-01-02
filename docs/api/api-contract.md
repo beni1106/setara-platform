@@ -276,6 +276,7 @@ POST /api/v1/sessions (customer, header Idempotency-Key wajib, tanpa body). Resp
 
 GET /api/v1/sessions (kasir): maksimal 100 session terbuka yang belum punya kasir atau miliknya,
 urut dari yang terlama. `data` berisi daftar objek seperti di atas.
+`GET /api/v1/sessions?queue=true` menampilkan sesi yang sudah berisi pesan atau draft dan masih perlu dilayani, dengan sesi terbaru di awal. Sesi dengan tiket yang sudah terbit keluar dari antrean.
 
 POST /api/v1/sessions/{session_id}/messages (header Idempotency-Key wajib)
 
@@ -294,12 +295,15 @@ GET /api/v1/sessions/{session_id}?after=12 (polling, disarankan tiap 2 detik)
 {
   "data": {
     "session": { "session_id": "UUID", "status": "open", "last_message_seq": 13, "...": "..." },
+    "viewer_role": "barista",
     "order": {
       "order_id": "UUID",
       "order_version_id": "UUID",
       "version_number": 1,
       "status": "pending_approval",
-      "total_amount_idr": 25000
+      "total_amount_idr": 25000,
+      "customer_approved": false,
+      "barista_approved": true
     },
     "messages": [ { "seq": 13, "...": "..." } ]
   }
@@ -307,6 +311,9 @@ GET /api/v1/sessions/{session_id}?after=12 (polling, disarankan tiap 2 detik)
 
 - `order` bernilai null jika belum ada order. Ambil detail item lewat GET /orders/{order_id}
   saat `version_number` berubah.
+- `viewer_role` menunjukkan peran token yang membaca sesi. AI Runtime hanya memproses pesan atas nama pemanggil dengan peran `customer`.
+- `customer_approved` dan `barista_approved` hanya berlaku pada `order_version_id` saat ini.
+  Ambil tiket dari `GET /api/v1/orders/{order_id}/ticket` setelah status menjadi `confirmed`.
 - `messages` berisi maksimal 100 pesan dengan `seq` lebih besar dari `after`. Untuk polling
   berikutnya, kirim `seq` terbesar yang sudah diterima di `messages`, bukan `last_message_seq`.
 

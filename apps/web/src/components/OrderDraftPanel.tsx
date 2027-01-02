@@ -102,10 +102,10 @@ export function OrderDraftPanel({
           <p className="text-xs font-bold text-ink-secondary">
             Nomor Tiket Antrean
           </p>
-          <p className="mt-1 font-mono text-3xl font-bold tracking-tight text-ink tabular-nums">
+          <p className="mt-1 font-mono text-lg font-bold tracking-tight text-ink tabular-nums wrap-anywhere sm:text-2xl">
             {ticket.ticketNumber}
           </p>
-          <p className="mt-1 text-xs font-semibold text-ink-secondary">
+          <p className="mt-1 text-xs font-semibold text-ink-secondary wrap-anywhere">
             {ticket.orderNumber} ·{' '}
             {ticket.fulfillment === 'dine_in' ? 'Di Tempat' : 'Bawa Pulang'} ·{' '}
             {formatTimeID(ticket.issuedAt)}
@@ -209,7 +209,7 @@ export function OrderDraftPanel({
           <h2 className="font-display text-base font-extrabold text-ink sm:text-lg">
             Ringkasan Pesanan
           </h2>
-          <p className="mt-0.5 font-mono text-xs font-semibold text-ink-secondary tabular-nums">
+          <p className="mt-0.5 font-mono text-xs font-semibold text-ink-secondary tabular-nums wrap-anywhere">
             {draft.orderNumber} · v{draft.version}
           </p>
         </div>

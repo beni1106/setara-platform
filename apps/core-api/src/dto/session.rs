@@ -104,11 +104,15 @@ pub struct SessionOrderSummary {
     pub version_number: i32,
     pub status: OrderStatus,
     pub total_amount_idr: i64,
+    pub customer_approved: bool,
+    pub barista_approved: bool,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct SessionDetailData {
     pub session: SessionData,
+    /// Peran token yang membaca sesi ini.
+    pub viewer_role: String,
     pub order: Option<SessionOrderSummary>,
     /// Paling banyak 100 pesan setelah `after`, urut dari yang terlama.
     pub messages: Vec<MessageData>,

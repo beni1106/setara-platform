@@ -10,6 +10,8 @@ export default function PelangganRoutePage() {
   const router = useRouter();
   const {
     state,
+    sessionCode,
+    syncError,
     isOnline,
     justReconnected,
     isProcessing,
@@ -50,6 +52,8 @@ export default function PelangganRoutePage() {
 
   return (
     <CustomerPage
+      sessionCode={sessionCode}
+      syncError={syncError}
       products={state.products}
       messages={state.messages}
       draft={state.draft}

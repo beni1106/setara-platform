@@ -31,6 +31,7 @@ export default function KasirRoutePage() {
 
   const {
     state,
+    sessionCode,
     isOnline,
     justReconnected,
     isMutating,
@@ -74,6 +75,8 @@ export default function KasirRoutePage() {
 
   return (
     <CashierPage
+      key={state.sessionId}
+      liveSession={process.env.NEXT_PUBLIC_SETARA_MODE === 'live' ? sessionCode : undefined}
       products={state.products}
       messages={state.messages}
       draft={state.draft}

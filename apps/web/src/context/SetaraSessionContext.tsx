@@ -11,6 +11,11 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from 'react';
+import { usePathname } from 'next/navigation';
+import { createSessionApiClient, pollLiveState, sessionCode, SessionUnavailableError } from '@/services/setaraLiveAdapter';
+import {
+  getCashierSessionSnapshot, getCashierSessionServerSnapshot, subscribeToCashierSession,
+} from '@/services/setaraAuth';
 import { useNetworkStatus } from '@/hooks/useNetworkStatus';
 import { createSetaraAdapter } from '@/services/createSetaraAdapter';
 import { fetchCoreCatalogProducts } from '@/services/setaraCoreCatalog';
@@ -59,6 +64,9 @@ type RetryAction =
 
 interface SetaraSessionContextValue {
   state: SyncedSetaraState;
+  sessionCode: string;
+  selectSession: (id: string) => void;
+  syncError: string | null;
   isOnline: boolean;
   justReconnected: boolean;
   isProcessing: boolean;
@@ -100,17 +108,96 @@ interface SetaraSessionContextValue {
 
 const SetaraSessionContext = createContext<SetaraSessionContextValue | null>(null);
 
+const cashierSelectionKey = 'setara_cashier_selected_session';
+const sessionIdPattern = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
+
+// Restore only the session ID for this tab and login. Core supplies the draft and ticket.
+function createCashierStore(authenticatedAt?: string) {
+  let snapshot: SyncedSetaraState | undefined;
+  const listeners = new Set<() => void>();
+  function read() {
+    if (snapshot) return snapshot;
+    const initial = getServerSyncedStateSnapshot();
+    snapshot = { ...initial, messages: [], draft: { ...initial.draft, orderNumber: '—' } };
+    if (authenticatedAt && typeof window !== 'undefined') {
+      try {
+        const saved = window.sessionStorage.getItem(cashierSelectionKey);
+        if (saved) {
+          const { login, sessionId } = JSON.parse(saved);
+          if (login === authenticatedAt && typeof sessionId === 'string' && sessionIdPattern.test(sessionId)) {
+            snapshot = { ...snapshot, sessionId };
+          }
+        }
+      } catch {
+        // A blocked or invalid sessionStorage entry leaves the picker available.
+      }
+    }
+    return snapshot;
+  }
+  return {
+    subscribe(fn: () => void) {
+      listeners.add(fn);
+      return () => { listeners.delete(fn); };
+    },
+    read,
+    save(next: SyncedSetaraState) {
+      const previousId = read().sessionId;
+      if (authenticatedAt && previousId !== next.sessionId) {
+        try {
+          if (sessionIdPattern.test(next.sessionId)) {
+            window.sessionStorage.setItem(cashierSelectionKey, JSON.stringify({
+              login: authenticatedAt,
+              sessionId: next.sessionId,
+            }));
+          } else {
+            window.sessionStorage.removeItem(cashierSelectionKey);
+          }
+        } catch {
+          // Keep the selected session usable in memory.
+        }
+      }
+      snapshot = next;
+      listeners.forEach(fn => fn());
+    },
+  };
+}
+
+const customerStore = {
+  read: getSyncedStateSnapshot,
+  subscribe: subscribeToSyncedStateStore,
+  save: saveAndBroadcastSyncedState,
+};
+
 export function SetaraSessionProvider({ children }: { children: ReactNode }) {
+  const path = usePathname();
+  const login = useSyncExternalStore(
+    subscribeToCashierSession, getCashierSessionSnapshot, getCashierSessionServerSnapshot
+  );
+  const cashier = path === '/kasir' && process.env.NEXT_PUBLIC_SETARA_MODE === 'live';
+  const key = cashier ? login?.authenticatedAt ?? 'login' : 'customer';
+  return (
+    <SessionProvider
+      key={key}
+      cashier={cashier}
+      cashierLoginAt={cashier ? login?.authenticatedAt : undefined}
+      active={cashier ? !!login : path === '/pelanggan'}
+    >
+      {children}
+    </SessionProvider>
+  );
+}
+
+function SessionProvider({ children, cashier, cashierLoginAt, active }: {
+  children: ReactNode; cashier: boolean; cashierLoginAt?: string; active: boolean;
+}) {
   const { isOnline, justReconnected } = useNetworkStatus();
   const adapter = useMemo(() => createSetaraAdapter(), []);
-
-  // Persisted state is an external store so SSR hydration stays deterministic.
-  const state = useSyncExternalStore(
-    subscribeToSyncedStateStore,
-    getSyncedStateSnapshot,
-    getServerSyncedStateSnapshot
+  const store = useMemo(
+    () => cashier ? createCashierStore(cashierLoginAt) : customerStore,
+    [cashier, cashierLoginAt]
   );
-
+  const state = useSyncExternalStore(store.subscribe, store.read, getServerSyncedStateSnapshot);
+  const [syncError, setSyncError] = useState<string | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
   const [isMutating, setIsMutating] = useState(false);
   const [isApproving, setIsApproving] = useState(false);
@@ -131,9 +218,9 @@ export function SetaraSessionProvider({ children }: { children: ReactNode }) {
   const commitState = useCallback(
     (next: SyncedSetaraState) => {
       adapter.syncProducts(next.products);
-      saveAndBroadcastSyncedState(next);
+      store.save(next);
     },
-    [adapter]
+    [adapter, store]
   );
 
   // Keep the adapter's catalog aligned with the current external-store snapshot.
@@ -160,8 +247,8 @@ export function SetaraSessionProvider({ children }: { children: ReactNode }) {
           return;
         }
 
-        const current = getSyncedStateSnapshot();
-        saveAndBroadcastSyncedState({
+        const current = store.read();
+        store.save({
           ...current,
           products,
           updatedAt: new Date().toISOString(),
@@ -178,7 +265,7 @@ export function SetaraSessionProvider({ children }: { children: ReactNode }) {
     return () => {
       isCurrent = false;
     };
-  }, [coreApiBaseUrl, isCoreCatalogLive, showToast]);
+  }, [coreApiBaseUrl, isCoreCatalogLive, showToast, store]);
 
   useEffect(() => () => {
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
@@ -193,13 +280,75 @@ export function SetaraSessionProvider({ children }: { children: ReactNode }) {
     });
   }, []);
 
-  const startNewSession = useCallback(() => {
+  const api = useMemo(() => createSessionApiClient(coreApiBaseUrl), [coreApiBaseUrl]);
+  const live = adapter.mode === 'live';
+  const busy = isMutating || isProcessing || isApproving;
+  const code = live ? sessionCode(state.sessionId) : '';
+
+  const selectSession = useCallback((id: string) => {
+    if (busy) return;
     const fresh = createFreshSyncedState(state.products, state.history);
+    if (cashier) {
+      fresh.messages = [];
+      fresh.draft.orderNumber = '—';
+      if (id) fresh.sessionId = id;
+    }
     commitState(fresh);
     setApiError(null);
+    setSyncError(null);
     lastFailedActionRef.current = null;
-    showToast('Sesi pesanan baru dimulai.');
-  }, [commitState, showToast, state.history, state.products]);
+  }, [busy, cashier, commitState, state.history, state.products]);
+
+  useEffect(() => {
+    if (!active || !code || !isOnline || busy || state.ticket) return;
+    let stopped = false;
+    let timer: number;
+    async function poll() {
+      try {
+        const next = await pollLiveState(api, state, cashier ? 'barista' : 'customer');
+        if (stopped || store.read() !== state) return;
+        setSyncError(null);
+        if (next !== state) {
+          if (next.draft.orderVersionId !== state.draft.orderVersionId) {
+            lastFailedActionRef.current = null;
+            setApiError(null);
+          }
+          commitState(next);
+        }
+      } catch (error) {
+        if (stopped || store.read() !== state) return;
+        if (error instanceof SessionUnavailableError) {
+          selectSession('');
+          setSyncError(cashier ? `${error.message} Pilih sesi lain.` : error.message);
+          stopped = true;
+          return;
+        }
+        setSyncError('Sesi belum tersinkron. Mencoba lagi secara otomatis.');
+      } finally {
+        if (!stopped) timer = window.setTimeout(poll, 1500);
+      }
+    }
+    void poll();
+    return () => { stopped = true; window.clearTimeout(timer); };
+  }, [active, api, busy, cashier, code, commitState, isOnline, selectSession, state, store]);
+
+  const startNewSession = useCallback(async () => {
+    if (busy) return;
+    if (!cashier && code && !state.ticket) {
+      if (!window.confirm('Tutup sesi ini dan batalkan pesanan yang belum disetujui kedua pihak?')) return;
+      setIsMutating(true);
+      try {
+        await api.closeSession(state.sessionId, 'customer');
+      } catch {
+        showToast('Sesi belum berhasil ditutup. Coba lagi.', 'warn');
+        return;
+      } finally {
+        setIsMutating(false);
+      }
+    }
+    selectSession('');
+    showToast(cashier ? 'Pilih sesi pelanggan dari antrean.' : 'Sesi pesanan baru dimulai.');
+  }, [api, busy, cashier, code, selectSession, showToast, state.sessionId, state.ticket]);
 
   const clearHistory = useCallback(() => {
     commitState({
@@ -235,6 +384,7 @@ export function SetaraSessionProvider({ children }: { children: ReactNode }) {
 
         commitState({
           ...state,
+          sessionId: result.sessionId ?? state.sessionId,
           messages: [...state.messages, result.customerMessage, result.agentMessage],
           draft: result.draft,
           revisionAlert: result.previousApprovalInvalidated
@@ -288,6 +438,7 @@ export function SetaraSessionProvider({ children }: { children: ReactNode }) {
       try {
         adapter.syncProducts(state.products);
         const result = await adapter.reviseDraft({
+          sessionId: state.sessionId,
           draft: state.draft,
           expectedVersion: state.draft.version,
           changes,
@@ -315,6 +466,7 @@ export function SetaraSessionProvider({ children }: { children: ReactNode }) {
 
         commitState({
           ...state,
+          sessionId: result.sessionId ?? state.sessionId,
           messages: nextMessages,
           draft: result.draft,
           revisionAlert: result.previousApprovalInvalidated
@@ -399,6 +551,7 @@ export function SetaraSessionProvider({ children }: { children: ReactNode }) {
       try {
         adapter.syncProducts(state.products);
         const result = await adapter.reviseDraft({
+          sessionId: state.sessionId,
           draft: state.draft,
           expectedVersion: state.draft.version,
           changes: [change],
@@ -408,6 +561,7 @@ export function SetaraSessionProvider({ children }: { children: ReactNode }) {
 
         commitState({
           ...state,
+          sessionId: result.sessionId ?? state.sessionId,
           messages: updatedMessages,
           draft: result.draft,
           revisionAlert: result.previousApprovalInvalidated
@@ -651,9 +805,22 @@ export function SetaraSessionProvider({ children }: { children: ReactNode }) {
   ]);
 
   const sendCashierQuickReply = useCallback(
-    (text: string) => {
+    async (text: string) => {
       if (!isOnline) {
         setOfflineError('Pesan balasan kasir');
+        return;
+      }
+      if (live) {
+        if (!code || state.ticket || busy) return;
+        setIsMutating(true);
+        try {
+          await api.postMessage(state.sessionId, 'barista', { type: 'text', body: text });
+          showToast('Pesan terkirim.');
+        } catch {
+          showToast('Pesan gagal terkirim. Coba lagi.', 'warn');
+        } finally {
+          setIsMutating(false);
+        }
         return;
       }
       commitState({
@@ -672,7 +839,7 @@ export function SetaraSessionProvider({ children }: { children: ReactNode }) {
       });
       showToast('Pesan terkirim ke layar pelanggan.');
     },
-    [commitState, isOnline, setOfflineError, showToast, state]
+    [api, busy, code, commitState, isOnline, live, setOfflineError, showToast, state]
   );
 
   const toggleProductAvailability = useCallback(
@@ -703,6 +870,9 @@ export function SetaraSessionProvider({ children }: { children: ReactNode }) {
 
   const value: SetaraSessionContextValue = {
     state,
+    selectSession,
+    sessionCode: code,
+    syncError,
     isOnline,
     justReconnected,
     isProcessing,

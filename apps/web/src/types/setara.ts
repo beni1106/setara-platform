@@ -159,12 +159,14 @@ export interface RevisionChange {
 }
 
 export interface DraftRevisionResult {
+  sessionId?: string;
   draft: OrderDraft;
   versionIncremented: boolean;
   previousApprovalInvalidated: boolean;
 }
 
 export interface CustomerInputResult {
+  sessionId?: string;
   customerMessage: SessionMessage;
   agentMessage: SessionMessage;
   draft: OrderDraft;
@@ -206,6 +208,7 @@ export interface SetaraServiceAdapter {
     currentDraft: OrderDraft;
   }): Promise<CustomerInputResult>;
   reviseDraft(params: {
+    sessionId?: string;
     draft: OrderDraft;
     expectedVersion: number;
     changes: RevisionChange[];
