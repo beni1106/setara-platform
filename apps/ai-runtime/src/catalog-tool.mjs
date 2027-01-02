@@ -3,7 +3,7 @@ import { fetchCoreJson, getCoreApiOrigin } from './core-api.mjs';
 const catalogPath = '/api/v1/products';
 
 function normalizeName(name) {
-  return name.normalize('NFKC').trim().toLowerCase();
+  return name.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 }
 
 export const searchCatalog = {
@@ -33,8 +33,13 @@ export const searchCatalog = {
     }
 
     const searchTerm = normalizeName(query);
+    if (!searchTerm) return { products: [] };
+    const paddedQuery = ` ${searchTerm} `;
     const products = data
-      .filter((product) => normalizeName(product.name).includes(searchTerm))
+      .filter((product) => {
+        const name = normalizeName(product.name);
+        return name && (name.includes(searchTerm) || paddedQuery.includes(` ${name} `));
+      })
       .map(({ id, sku, name, price_idr, is_available }) => ({
         product_id: id,
         sku,

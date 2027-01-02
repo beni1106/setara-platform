@@ -43,11 +43,12 @@ async function assertCashierCannotRunAgent(payload) {
   console.log('Token kasir dapat membaca sesi, tetapi ditolak oleh AI Runtime.');
 }
 
-async function send(text, baseVersion = null) {
-  const { message_id } = await call(core, `${sessionPath}/messages`, {
+async function send(text, baseVersion = null, sessionId = session_id) {
+  const path = `/api/v1/sessions/${sessionId}`;
+  const { message_id } = await call(core, `${path}/messages`, {
     token, mutate: true, body: { type: 'text', body: text },
   });
-  const input = { session_id, message_id, base_version: baseVersion };
+  const input = { session_id: sessionId, message_id, base_version: baseVersion };
   if (baseVersion === null && text === 'Saya mau Americano') {
     const visible = await call(core, sessionPath, { token: cashierToken });
     assert.equal(visible.viewer_role, 'barista');
@@ -89,3 +90,35 @@ assert.equal(latest.items[0].quantity, 1);
 console.log(`Revisi dari konteks v${latest.version_number}: 1 × ${latest.items[0].product_name}, Rp${latest.total_amount_idr}`);
 
 await call(core, sessionPath + '/close', { token, create: true, mutate: true });
+
+const mixed = await call(core, '/api/v1/sessions', { token, create: true, mutate: true });
+try {
+  const result = await send('Dua Americano dan tiga Cafe Latte', null, mixed.session_id);
+  assert.equal(result.action, 'draft_created', result.message?.body);
+  assert.deepEqual(result.tools, ['search_catalog']);
+  const path = `/api/v1/orders/${result.order.order_id}`;
+  const before = await call(core, path, { token });
+  const itemsAndQuantities = draft => Object.fromEntries(draft.items.map(item => [item.product_name, item.quantity]));
+  assert.deepEqual(itemsAndQuantities(before), { Americano: 2, 'Cafe Latte': 3 });
+  assert.equal(before.items.length, 2);
+  assert.equal(before.total_amount_idr, 111000);
+  console.log('Draft campuran v1: 2 Americano + 3 Cafe Latte, Rp111000.');
+
+  const ambiguous = await send('Ubah jadi empat saja', before.version_number, mixed.session_id);
+  assert.equal(ambiguous.action, 'clarification', ambiguous.message?.body);
+  assert.equal((await call(core, path, { token })).order_version_id, before.order_version_id);
+  console.log(`Revisi tanpa nama menu menunggu klarifikasi: ${ambiguous.message.body}`);
+
+  const targeted = await send('Ubah jumlah Americano jadi satu saja', before.version_number, mixed.session_id);
+  assert.equal(targeted.action, 'draft_revised', targeted.message?.body);
+  const after = await call(core, path, { token: cashierToken });
+  assert.equal(after.version_number, 2);
+  assert.equal(after.items.length, 2);
+  assert.deepEqual(itemsAndQuantities(after), { Americano: 1, 'Cafe Latte': 3 });
+  assert.deepEqual(after.items.find(item => item.product_name === 'Cafe Latte'),
+    before.items.find(item => item.product_name === 'Cafe Latte'));
+  assert.equal(after.total_amount_idr, 93000);
+  console.log('Draft campuran v2: 1 Americano + 3 Cafe Latte, Rp93000. Item Latte tidak berubah.');
+} finally {
+  await call(core, `/api/v1/sessions/${mixed.session_id}/close`, { token, create: true, mutate: true });
+}

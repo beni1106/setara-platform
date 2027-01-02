@@ -28,6 +28,11 @@ test('Catalog search returns no products for an unknown name', async () => {
   assert.deepEqual(result, { products: [] });
 });
 
+test('A combined catalog query resolves the two named products', async () => {
+  const { products } = await searchCatalog.execute({ query: 'Dua Americano dan tiga Cafe Latte' });
+  assert.deepEqual(products.map(product => product.name).sort(), ['Americano', 'Cafe Latte']);
+});
+
 test('Catalog search rejects a blank query', async () => {
   await assert.rejects(searchCatalog.execute({ query: ' ' }), TypeError);
 });

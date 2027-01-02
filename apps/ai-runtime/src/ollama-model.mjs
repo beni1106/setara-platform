@@ -70,9 +70,10 @@ export async function generateOllamaDecision({ prompt, schema, catalogTool }) {
 
   // Some local model templates return plain text instead of native tool calls.
   // Constrain the retry to search terms and still resolve all IDs via Core.
-  if (!catalog.size || (!lookup.tool_calls?.length && context.current_items.length)) {
+  const groupedRequest = /\b(dan|serta|sama|plus)\b|,/i.test(context.latest_order_request);
+  if (!catalog.size || groupedRequest || (!lookup.tool_calls?.length && context.current_items.length)) {
     const retry = await chat([
-      { role: 'system', content: 'Extract product names for search_catalog from the customer request. Use previous messages for short answers. Remove quantities, verbs and modifiers. Example: "dua kopi susu" gives ["kopi susu"]. Return an empty list if unrelated.' },
+      { role: 'system', content: 'Extract each product name into its own search_catalog query. Use previous messages for short answers. Remove quantities, verbs and modifiers. Example: "dua kopi susu dan satu teh" gives {"queries":["kopi susu","teh"]}. Return an empty list if unrelated.' },
       request,
     ], { format: {
       type: 'object',
@@ -97,6 +98,7 @@ export async function generateOllamaDecision({ prompt, schema, catalogTool }) {
         'A number in response to a quantity question completes the pending item. Example: the customer says "Saya mau Americano", you ask for the quantity, then the customer says "Dua". Use a draft of two units of the catalog Americano.',
         'For clarification ask one direct question in Indonesian, with no product IDs. Use reply only for questions or messages unrelated to changing the order.',
         'For revisions output the whole draft, retaining unchanged items and their order_item_id. Use null order_item_id for additions. Preserve notes unless explicitly changed.',
+        'For a quantity edit with multiple current items, ask for the menu name and the new quantity if the customer did not identify the item.',
         'Use update_note=true with a note for explicitly requested customization. A request to cancel the whole order should be directed to the session controls.',
         'Example for a matched available product p1 and a request for two: {"action":"draft","message":null,"options":[],"items":[{"product_id":"p1","quantity":2,"order_item_id":null,"update_note":false,"note":null}]}',
         'Example for a matched product with no quantity stated: {"action":"clarification","message":"Mau pesan berapa?","options":[],"items":[]}',

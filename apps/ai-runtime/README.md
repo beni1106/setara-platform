@@ -63,7 +63,9 @@ Contoh alur demo:
 
 Satu instance runtime memproses maksimal satu permintaan aktif per session. Jalankan satu instance untuk demo. `OPENAI_MODEL` bisa diatur dari environment dan defaultnya `gpt-5.4-mini`.
 
-Jalankan `node apps/ai-runtime/test/message-draft-live.mjs` dari root repo setelah layanan lokal aktif, data dummy dimuat, dan kode kasir tersedia di `.env` root. Tes memeriksa penolakan token kasir saat memanggil agent, klarifikasi jumlah, pembuatan draft, dan revisi melalui konteks percakapan.
+Jalankan `node apps/ai-runtime/test/message-draft-live.mjs` dari root repo setelah layanan lokal aktif, data dummy dimuat, dan kode kasir tersedia di `.env` root. Tes memeriksa penolakan token kasir saat memanggil agent, klarifikasi jumlah, pembuatan draft, dan revisi melalui konteks percakapan. Alur beberapa menu memeriksa bahwa revisi tanpa nama memerlukan klarifikasi dan perubahan jumlah untuk satu item mempertahankan item lainnya.
+
+Jalankan `npm.cmd run test:revision --prefix apps/ai-runtime` untuk menguji validasi revisi dengan respons model simulasi. Tes ini bisa dijalankan tanpa Ollama dan Core API.
 
 ## Uji interpretasi dengan OpenAI
 

@@ -1,4 +1,5 @@
 import { generateText, isStepCount, jsonSchema, Output, tool } from 'ai';
+import { isDeepStrictEqual } from 'node:util';
 
 import { searchCatalog } from './catalog-tool.mjs';
 import { generateOllamaDecision } from './ollama-model.mjs';
@@ -69,6 +70,15 @@ function statedQuantities(text) {
     ([number]) => quantityWords.get(number) ?? Number(number)));
 }
 
+function quantityEdit(text) {
+  const normalized = text.normalize('NFKC').toLowerCase().trim().replace(/[.!?]+$/, '').replace(/\s+/g, ' ');
+  const match = /^(?:tolong )?(?:ubah|ganti) (?:(.+?) )?(?:jadi|menjadi) (.+?)(?: saja)?$/.exec(normalized);
+  if (!match) return null;
+  const target = (match[1] ?? '').replace(/^jumlah(?:nya)?\s*/, '');
+  const quantity = quantityWords.get(match[2]) ?? (/^[1-9][0-9]?$/.test(match[2]) ? Number(match[2]) : null);
+  return quantity === null ? null : { target, quantity };
+}
+
 function latestOrderRequest(messages) {
   const latest = messages.at(-1).body;
   const answer = latest.toLowerCase().trim().replace(/[.!?]+$/, '');
@@ -81,7 +91,7 @@ function latestOrderRequest(messages) {
   return earlier ? `${earlier.body}\nCustomer supplied quantity: ${answer}` : latest;
 }
 
-function checkedItems(items, products, currentOrder, messages) {
+function checkedItems(items, products, currentOrder, messages, quantityChange) {
   if (!Array.isArray(items) || items.length < 1 || items.length > 50) {
     return null;
   }
@@ -131,10 +141,36 @@ function checkedItems(items, products, currentOrder, messages) {
       customization,
     });
   }
+  if (quantityChange) {
+    if (checked.length !== existingItems.size || usedItemIds.size !== existingItems.size) return null;
+    for (const item of checked) {
+      const existing = existingItems.get(item.order_item_id);
+      const quantity = item.order_item_id === quantityChange.itemId ? quantityChange.quantity : existing.quantity;
+      if (item.quantity !== quantity ||
+          !isDeepStrictEqual(item.customization, existing.customization ?? {})) return null;
+    }
+  } else if (usedItemIds.size < existingItems.size &&
+      !/\b(hapus|batal(?:kan)?|ganti|tukar|coret|tidak jadi|enggak jadi|nggak jadi|gak jadi)\b/i.test(latestText)) {
+    return null;
+  }
   return checked;
 }
 
 export async function understandOrder(provider, { messages, currentOrder }) {
+  const edit = currentOrder && quantityEdit(messages.at(-1).body);
+  let quantityChange;
+  if (edit) {
+    const candidates = edit.target
+      ? currentOrder.items.filter(item =>
+          ` ${item.product_name.normalize('NFKC').toLowerCase()} `.includes(` ${edit.target} `))
+      : currentOrder.items;
+    if (candidates.length > 1) {
+      return { action: 'clarification', message: 'Menu mana yang mau diubah? Tulis nama menu dan jumlah barunya.', options: [], tools: [] };
+    }
+    if (candidates.length === 1) {
+      quantityChange = { itemId: candidates[0].order_item_id, quantity: edit.quantity };
+    }
+  }
   const products = new Map();
   let catalogLookups = 0;
   const catalogTool = {
@@ -177,7 +213,7 @@ export async function understandOrder(provider, { messages, currentOrder }) {
       })).output;
   const tools = catalogLookups ? ['search_catalog'] : [];
   if (decision?.action === 'draft') {
-    const items = checkedItems(decision.items, products, currentOrder, messages);
+    const items = checkedItems(decision.items, products, currentOrder, messages, quantityChange);
     if (items) return { action: 'draft', items, tools };
 
     const singleProduct = products.size === 1 ? products.values().next().value : null;
