@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import {
   type CashierSession,
+  isSetaraAuthLiveMode,
   requestCashierToken,
   saveCashierSession,
   setAuthToken,
@@ -26,13 +27,13 @@ interface CashierLoginViewProps {
   onBackToPortal: () => void;
 }
 
-const MIN_ACCESS_CODE_LENGTH = 4;
+const MIN_ACCESS_CODE_LENGTH = 12;
 
 /**
  * Halaman login konsol kasir SETARA.
  *
  * Koneksi backend siap pakai:
- * - Saat `NEXT_PUBLIC_SETARA_MODE="live"` dan `NEXT_PUBLIC_CORE_API_URL` diisi,
+ * - Saat `NEXT_PUBLIC_SETARA_AUTH_MODE="live"` dan `NEXT_PUBLIC_CORE_API_URL` diisi,
  *   form ini otomatis memanggil `POST {CORE_API_URL}/api/v1/auth/cashier`
  *   dengan payload `{ access_code }`, lalu menyimpan token Bearer `barista`
  *   ke `localStorage` via `setaraAuth.ts`.
@@ -49,8 +50,7 @@ export function CashierLoginView({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  const isLiveMode =
-    (process.env.NEXT_PUBLIC_SETARA_MODE ?? 'mock').toLowerCase() === 'live';
+  const isLiveMode = isSetaraAuthLiveMode();
   const coreApiBaseUrl = (process.env.NEXT_PUBLIC_CORE_API_URL ?? '').trim();
 
   const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {

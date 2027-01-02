@@ -1,8 +1,10 @@
 'use client';
 
+import { useEffect } from 'react';
 import { useRouter } from 'next/navigation';
 import { CustomerPage } from '@/views/CustomerPage';
 import { useSetaraSession } from '@/context/SetaraSessionContext';
+import { ensureGuestToken, isSetaraAuthLiveMode } from '@/services/setaraAuth';
 
 export default function PelangganRoutePage() {
   const router = useRouter();
@@ -27,6 +29,24 @@ export default function PelangganRoutePage() {
     applyRevision,
     approveByCustomer,
   } = useSetaraSession();
+
+  const authLiveMode = isSetaraAuthLiveMode();
+  const coreApiBaseUrl = process.env.NEXT_PUBLIC_CORE_API_URL?.trim() ?? '';
+
+  useEffect(() => {
+    if (!authLiveMode || !coreApiBaseUrl) return;
+
+    let isCurrent = true;
+    void ensureGuestToken(coreApiBaseUrl).catch((error: unknown) => {
+      if (!isCurrent) return;
+      const detail = error instanceof Error ? error.message : 'Silakan coba lagi.';
+      showToast(`Autentikasi customer ke Backend gagal: ${detail}`, 'warn');
+    });
+
+    return () => {
+      isCurrent = false;
+    };
+  }, [authLiveMode, coreApiBaseUrl, showToast]);
 
   return (
     <CustomerPage

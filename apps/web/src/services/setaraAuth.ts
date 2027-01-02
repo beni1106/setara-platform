@@ -1,11 +1,8 @@
 'use client';
 
 /**
- * Manajemen token autentikasi terpusat untuk SETARA Core API & AI Runtime.
- *
- * Seluruh header `Authorization: Bearer <token>` diambil dari modul ini agar
- * mudah beralih antara token development lokal (`dev:customer`, `dev:barista`)
- * dan token sesi online (`POST /api/v1/auth/guest` & `POST /api/v1/auth/cashier`).
+ * Autentikasi browser untuk SETARA Core API.
+ * Token asli disimpan hanya di localStorage browser dan tidak pernah dicetak ke log.
  */
 
 export type SetaraAuthRole = 'customer' | 'barista';
@@ -15,36 +12,85 @@ const STORAGE_KEYS: Record<SetaraAuthRole, string> = {
   barista: 'setara_auth_token_barista',
 };
 
+const EXPIRY_KEYS: Record<SetaraAuthRole, string> = {
+  customer: 'setara_auth_expiry_customer',
+  barista: 'setara_auth_expiry_barista',
+};
+
 const DEFAULT_DEV_TOKENS: Record<SetaraAuthRole, string> = {
   customer: process.env.NEXT_PUBLIC_DEV_CUSTOMER_TOKEN || 'dev:customer',
   barista: process.env.NEXT_PUBLIC_DEV_CASHIER_TOKEN || 'dev:barista',
 };
 
-export function getAuthToken(role: SetaraAuthRole): string {
-  if (typeof window !== 'undefined') {
-    try {
-      const saved = window.localStorage.getItem(STORAGE_KEYS[role]);
-      if (saved && saved.trim()) {
-        return saved.trim();
-      }
-    } catch {
-      // Abaikan jika storage diblokir browser
-    }
-  }
-  return DEFAULT_DEV_TOKENS[role];
+const TOKEN_EXPIRY_BUFFER_MS = 60_000;
+
+export function isSetaraAuthLiveMode(): boolean {
+  return (process.env.NEXT_PUBLIC_SETARA_AUTH_MODE ?? 'mock').toLowerCase() === 'live';
 }
 
-export function setAuthToken(role: SetaraAuthRole, token: string): void {
+function readStoredToken(role: SetaraAuthRole): string | null {
+  if (typeof window === 'undefined') return null;
+
+  try {
+    const token = window.localStorage.getItem(STORAGE_KEYS[role])?.trim();
+    if (!token) return null;
+
+    // Token mock/dev tidak boleh dipakai ketika autentikasi Core API live aktif.
+    if (token.startsWith('dev:') || token.startsWith('mock:')) {
+      if (isSetaraAuthLiveMode()) {
+        clearAuthToken(role);
+        return null;
+      }
+      return token;
+    }
+
+    const rawExpiry = window.localStorage.getItem(EXPIRY_KEYS[role]);
+    const expiry = rawExpiry ? Date.parse(rawExpiry) : Number.NaN;
+    if (!Number.isFinite(expiry) || expiry <= Date.now() + TOKEN_EXPIRY_BUFFER_MS) {
+      clearAuthToken(role);
+      return null;
+    }
+
+    return token;
+  } catch {
+    return null;
+  }
+}
+
+export function hasValidStoredAuthToken(role: SetaraAuthRole): boolean {
+  return Boolean(readStoredToken(role));
+}
+
+export function getAuthToken(role: SetaraAuthRole): string {
+  const stored = readStoredToken(role);
+  if (stored) return stored;
+
+  // Hindari mengirim token dev secara tidak sengaja saat integrasi Core API aktif.
+  return isSetaraAuthLiveMode() ? '' : DEFAULT_DEV_TOKENS[role];
+}
+
+export function setAuthToken(
+  role: SetaraAuthRole,
+  token: string,
+  expiresAt?: string
+): void {
   if (typeof window === 'undefined') return;
+
   try {
     const trimmed = token.trim();
     if (trimmed) {
       window.localStorage.setItem(STORAGE_KEYS[role], trimmed);
+      if (expiresAt) {
+        window.localStorage.setItem(EXPIRY_KEYS[role], expiresAt);
+      } else {
+        window.localStorage.removeItem(EXPIRY_KEYS[role]);
+      }
     } else {
       window.localStorage.removeItem(STORAGE_KEYS[role]);
+      window.localStorage.removeItem(EXPIRY_KEYS[role]);
     }
   } catch {
-    // Abaikan jika storage diblokir browser
+    // Storage browser dapat diblokir oleh kebijakan browser.
   }
 }
 
@@ -52,8 +98,9 @@ export function clearAuthToken(role: SetaraAuthRole): void {
   if (typeof window === 'undefined') return;
   try {
     window.localStorage.removeItem(STORAGE_KEYS[role]);
+    window.localStorage.removeItem(EXPIRY_KEYS[role]);
   } catch {
-    // Abaikan jika storage diblokir browser
+    // Abaikan jika storage diblokir browser.
   }
 }
 
@@ -62,65 +109,95 @@ export function buildAuthHeaders(role: SetaraAuthRole): Record<string, string> {
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
+interface AuthTokenData {
+  token?: string;
+  access_token?: string;
+  token_type?: string;
+  role?: string;
+  expires_at?: string;
+}
+
 interface AuthTokenResponse {
-  data?: { token?: string; access_token?: string };
+  data?: AuthTokenData;
   token?: string;
   access_token?: string;
 }
 
-function extractToken(payload: AuthTokenResponse): string {
+function extractAuthData(payload: AuthTokenResponse): { token: string; expiresAt?: string } {
   const token =
     payload.data?.token ||
     payload.data?.access_token ||
     payload.token ||
     payload.access_token;
+
   if (!token) {
     throw new Error('Server autentikasi tidak mengembalikan token.');
   }
-  return token;
+
+  return { token, expiresAt: payload.data?.expires_at };
 }
 
-/**
- * Meminta token tamu otomatis untuk pelanggan (POST /api/v1/auth/guest).
- */
+async function parseAuthResponse(response: Response, action: string): Promise<AuthTokenResponse> {
+  if (!response.ok) {
+    let code = '';
+    try {
+      const errorBody = (await response.json()) as { code?: string };
+      code = errorBody.code ?? '';
+    } catch {
+      // Respons error mungkin tidak berisi JSON.
+    }
+
+    if (response.status === 429) {
+      throw new Error('Terlalu banyak percobaan. Tunggu beberapa saat lalu coba lagi.');
+    }
+    if (code === 'INVALID_ACCESS_CODE' || response.status === 401) {
+      throw new Error('Kode akses kasir tidak valid.');
+    }
+    throw new Error(`${action} gagal (HTTP ${response.status}).`);
+  }
+
+  return (await response.json()) as AuthTokenResponse;
+}
+
+/** Membuat token customer hanya jika belum ada token valid yang tersimpan. */
+export async function ensureGuestToken(coreApiBaseUrl: string): Promise<string> {
+  const savedToken = readStoredToken('customer');
+  if (savedToken) return savedToken;
+  return requestGuestToken(coreApiBaseUrl);
+}
+
+/** POST /api/v1/auth/guest — backend mengeluarkan token customer selama 24 jam. */
 export async function requestGuestToken(coreApiBaseUrl: string): Promise<string> {
   const baseUrl = coreApiBaseUrl.replace(/\/+$/, '');
-  const res = await fetch(`${baseUrl}/api/v1/auth/guest`, {
+  const response = await fetch(`${baseUrl}/api/v1/auth/guest`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { Accept: 'application/json' },
+    cache: 'no-store',
   });
-  if (!res.ok) {
-    throw new Error(`Gagal memperoleh token tamu (${res.status}).`);
-  }
-  const body = (await res.json()) as AuthTokenResponse;
-  const token = extractToken(body);
-  setAuthToken('customer', token);
+  const payload = await parseAuthResponse(response, 'Meminta token customer');
+  const { token, expiresAt } = extractAuthData(payload);
+  setAuthToken('customer', token, expiresAt);
   return token;
 }
 
-/**
- * Menukar kode akses kasir menjadi token barista (POST /api/v1/auth/cashier).
- */
+/** POST /api/v1/auth/cashier — menukar access code dengan token kasir 12 jam. */
 export async function requestCashierToken(
   coreApiBaseUrl: string,
   accessCode: string
 ): Promise<string> {
   const baseUrl = coreApiBaseUrl.replace(/\/+$/, '');
-  const res = await fetch(`${baseUrl}/api/v1/auth/cashier`, {
+  const response = await fetch(`${baseUrl}/api/v1/auth/cashier`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
     body: JSON.stringify({ access_code: accessCode.trim() }),
+    cache: 'no-store',
   });
-  if (!res.ok) {
-    throw new Error(
-      res.status === 401 || res.status === 403
-        ? 'Kode akses kasir tidak valid.'
-        : `Gagal login kasir (${res.status}).`
-    );
-  }
-  const body = (await res.json()) as AuthTokenResponse;
-  const token = extractToken(body);
-  setAuthToken('barista', token);
+  const payload = await parseAuthResponse(response, 'Login kasir');
+  const { token, expiresAt } = extractAuthData(payload);
+  setAuthToken('barista', token, expiresAt);
   return token;
 }
 
@@ -132,21 +209,27 @@ export interface CashierSession {
 
 const CASHIER_SESSION_KEY = 'setara_cashier_session_v1';
 
-/**
- * Mengambil metadata sesi kasir aktif (tanpa pernah menyimpan kode akses/password).
- */
+/** Mengambil metadata sesi kasir; sesi live dianggap tidak valid jika token kedaluwarsa. */
 function parseCashierSession(raw: string | null): CashierSession | null {
   if (!raw) return null;
   try {
     const parsed = JSON.parse(raw) as Partial<CashierSession>;
     if (!parsed?.authenticatedAt) return null;
+
+    const mode = parsed.mode === 'live' ? 'live' : 'mock';
+    if (isSetaraAuthLiveMode()) {
+      if (mode !== 'live' || !hasValidStoredAuthToken('barista')) return null;
+    } else if (mode === 'live' && !hasValidStoredAuthToken('barista')) {
+      return null;
+    }
+
     return {
       displayName:
         typeof parsed.displayName === 'string' && parsed.displayName.trim()
           ? parsed.displayName.trim()
           : 'Kasir',
       authenticatedAt: parsed.authenticatedAt,
-      mode: parsed.mode === 'live' ? 'live' : 'mock',
+      mode,
     };
   } catch {
     return null;
@@ -172,6 +255,11 @@ export function getCashierSessionSnapshot(): CashierSession | null {
     cachedCashierSessionRaw = raw;
     cachedCashierSession = parseCashierSession(raw);
   }
+
+  if (cachedCashierSession?.mode === 'live' && !hasValidStoredAuthToken('barista')) {
+    return null;
+  }
+
   return cachedCashierSession;
 }
 
@@ -185,7 +273,9 @@ export function subscribeToCashierSession(onStoreChange: () => void): () => void
   if (typeof window === 'undefined') return () => {};
 
   const handleStorage = (event: StorageEvent) => {
-    if (event.key === CASHIER_SESSION_KEY) onStoreChange();
+    if (event.key === CASHIER_SESSION_KEY || event.key === STORAGE_KEYS.barista || event.key === EXPIRY_KEYS.barista) {
+      onStoreChange();
+    }
   };
 
   window.addEventListener('storage', handleStorage);
@@ -214,7 +304,7 @@ export function saveCashierSession(session: CashierSession): void {
     window.localStorage.setItem(CASHIER_SESSION_KEY, JSON.stringify(session));
     notifyCashierSessionChange();
   } catch {
-    // Abaikan jika storage diblokir browser
+    // Abaikan jika storage diblokir browser.
   }
 }
 
@@ -224,13 +314,11 @@ export function clearCashierSession(): void {
     window.localStorage.removeItem(CASHIER_SESSION_KEY);
     notifyCashierSessionChange();
   } catch {
-    // Abaikan jika storage diblokir browser
+    // Abaikan jika storage diblokir browser.
   }
 }
 
-/**
- * Menghapus token barista dan metadata sesi kasir secara bersamaan saat logout.
- */
+/** Menghapus token kasir dan metadata sesi kasir saat logout. */
 export function signOutCashier(): void {
   clearAuthToken('barista');
   clearCashierSession();

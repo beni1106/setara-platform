@@ -13,6 +13,7 @@ import {
 } from 'react';
 import { useNetworkStatus } from '@/hooks/useNetworkStatus';
 import { createSetaraAdapter } from '@/services/createSetaraAdapter';
+import { fetchCoreCatalogProducts } from '@/services/setaraCoreCatalog';
 import {
   appendTicketToHistory,
   createFreshSyncedState,
@@ -139,6 +140,45 @@ export function SetaraSessionProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     adapter.syncProducts(state.products);
   }, [adapter, state.products]);
+
+  // Product catalog can connect to Core API independently from the mock order/AI flow.
+  const coreApiBaseUrl = process.env.NEXT_PUBLIC_CORE_API_URL?.trim() ?? '';
+  const isCoreCatalogLive =
+    (process.env.NEXT_PUBLIC_SETARA_CATALOG_MODE ?? 'mock').toLowerCase() === 'live';
+
+  useEffect(() => {
+    if (!isCoreCatalogLive || !coreApiBaseUrl) return;
+
+    let isCurrent = true;
+    const loadCatalog = async () => {
+      try {
+        const products = await fetchCoreCatalogProducts(coreApiBaseUrl);
+        if (!isCurrent) return;
+
+        if (products.length === 0) {
+          showToast('Katalog Backend kosong. Katalog lokal tetap ditampilkan.', 'warn');
+          return;
+        }
+
+        const current = getSyncedStateSnapshot();
+        saveAndBroadcastSyncedState({
+          ...current,
+          products,
+          updatedAt: new Date().toISOString(),
+        });
+        showToast(`${products.length} produk berhasil dimuat dari Core API.`);
+      } catch (error) {
+        if (!isCurrent) return;
+        const detail = error instanceof Error ? error.message : 'Periksa koneksi Backend.';
+        showToast(`Gagal memuat katalog Backend: ${detail}`, 'warn');
+      }
+    };
+
+    void loadCatalog();
+    return () => {
+      isCurrent = false;
+    };
+  }, [coreApiBaseUrl, isCoreCatalogLive, showToast]);
 
   useEffect(() => () => {
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
