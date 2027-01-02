@@ -7,7 +7,7 @@ Pesanan baru menjadi tiket setelah pelanggan dan kasir menyetujui versi pesanan 
 ## Status Fitur
 
 - Core API menyimpan katalog, percakapan, versi pesanan, persetujuan, dan tiket di PostgreSQL. Harga diambil dari katalog Core API.
-- AI Runtime memakai Qwen3 4B melalui Ollama. Alur lokal yang diuji mencakup pencarian katalog, klarifikasi jumlah atau nama item, pembuatan draft beberapa menu, dan revisi jumlah pada satu item.
+- AI Runtime memakai Qwen3 4B melalui Ollama. Alur lokal yang diuji mencakup pencarian katalog, klarifikasi jumlah atau nama item, konfirmasi salah ketik, pembuatan draft beberapa menu, dan revisi jumlah pada satu item. Katalog simulasi menguji bahwa pesanan baru dengan menu habis menunggu pilihan pengganti.
 - Frontend pelanggan dan kasir memakai Core API untuk menyelaraskan sesi, versi draft, persetujuan, dan tiket. Tes Playwright menjalankan profil browser terpisah, simulasi putus koneksi, pemulihan setelah reload kasir, dan antrean dua pelanggan.
 - Pengujian dari HP fisik, uji model dengan contoh menu yang lebih beragam, dan integrasi OpenAI langsung masih tertunda. Akun kasir perorangan, sinkronisasi stok dan penetapan harga modifier masih perlu dikerjakan.
 

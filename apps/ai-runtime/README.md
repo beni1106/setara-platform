@@ -67,6 +67,8 @@ Jalankan `node apps/ai-runtime/test/message-draft-live.mjs` dari root repo setel
 
 Jalankan `npm.cmd run test:revision --prefix apps/ai-runtime` untuk menguji validasi revisi dengan respons model simulasi. Tes ini bisa dijalankan tanpa Ollama dan Core API.
 
+Untuk pesanan baru, agent dapat meminta konfirmasi jika satu nama menu mirip dengan nama resmi di katalog. Jika pesanan menyebut menu yang sedang habis, agent meminta pelanggan menulis ulang pesanan dan menunggu sebelum menyimpan draft. Jalankan `npm.cmd run test:menu --prefix apps/ai-runtime` untuk menguji kondisi ini dengan katalog simulasi.
+
 ## Uji interpretasi dengan OpenAI
 
 `src/openai-catalog-probe.mjs` menggunakan OpenAI Responses API lewat Vercel AI SDK dan mendaftarkan tool `search_catalog` untuk uji baca-saja. Tes ini memeriksa bahwa model memanggil tool katalog, memilih ID dari hasil tool, dan membaca jumlah dari teks pesanan. Alur bisnis untuk menyimpan draft atau menyetujui pesanan berada di luar uji ini.

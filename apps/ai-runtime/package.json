@@ -10,6 +10,7 @@
     "start": "node --env-file-if-exists=.env src/server.mjs",
     "dev": "node --env-file-if-exists=.env --watch src/server.mjs",
     "check": "node --check src/server.mjs",
+    "test:menu": "node --test test/menu-clarification.test.mjs",
     "test:revision": "node --test test/order-revision.test.mjs",
     "test:catalog": "node --env-file-if-exists=.env --test test/catalog-live.mjs",
     "test:openai": "node --env-file-if-exists=.env test/openai-live.mjs",

@@ -122,3 +122,29 @@ try {
 } finally {
   await call(core, `/api/v1/sessions/${mixed.session_id}/close`, { token, create: true, mutate: true });
 }
+
+const menu = await call(core, '/api/v1/sessions', { token, create: true, mutate: true });
+const menuSessionPath = `/api/v1/sessions/${menu.session_id}`;
+try {
+  const unknown = await send('Satu Es Durian', null, menu.session_id);
+  assert.equal(unknown.action, 'clarification', unknown.message?.body);
+  assert.equal((await call(core, menuSessionPath, { token })).order, null);
+  console.log('Es Durian tidak cocok dengan katalog dan tidak membuat draft.');
+
+  const typo = await send('Satu Capuccino', null, menu.session_id);
+  assert.equal(typo.action, 'clarification', typo.message?.body);
+  assert.match(typo.message.body, /Cappuccino/);
+  assert.equal((await call(core, menuSessionPath, { token })).order, null);
+  console.log(`Klarifikasi salah ketik: ${typo.message.body}`);
+
+  const corrected = await send('Satu Cappuccino', null, menu.session_id);
+  assert.equal(corrected.action, 'draft_created', corrected.message?.body);
+  const correctedOrder = await call(core, `/api/v1/orders/${corrected.order.order_id}`, { token });
+  assert.equal(correctedOrder.items.length, 1);
+  assert.equal(correctedOrder.items[0].product_name, 'Cappuccino');
+  assert.equal(correctedOrder.items[0].quantity, 1);
+  assert.equal(correctedOrder.total_amount_idr, 27000);
+  console.log('Setelah nama dikonfirmasi, draft berisi 1 Cappuccino seharga Rp27000.');
+} finally {
+  await call(core, menuSessionPath + '/close', { token, create: true, mutate: true });
+}

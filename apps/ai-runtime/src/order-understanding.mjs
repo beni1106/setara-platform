@@ -1,7 +1,7 @@
 import { generateText, isStepCount, jsonSchema, Output, tool } from 'ai';
 import { isDeepStrictEqual } from 'node:util';
 
-import { searchCatalog } from './catalog-tool.mjs';
+import { inspectCatalogRequest, searchCatalog } from './catalog-tool.mjs';
 import { generateOllamaDecision } from './ollama-model.mjs';
 import { createOpenAIModel } from './openai-model.mjs';
 
@@ -157,7 +157,28 @@ function checkedItems(items, products, currentOrder, messages, quantityChange) {
 }
 
 export async function understandOrder(provider, { messages, currentOrder }) {
-  const edit = currentOrder && quantityEdit(messages.at(-1).body);
+  const latest = messages.at(-1).body;
+  const request = latestOrderRequest(messages);
+  if (!currentOrder && statedQuantities(request).size) {
+    const { unavailable, suggestions } = await inspectCatalogRequest(request);
+    if (unavailable.length) {
+      return {
+        action: 'clarification',
+        message: `Maaf, ${unavailable.join(', ')} sedang habis. Tulis ulang pesanan lengkap dengan menu pengganti dan jumlahnya.`,
+        options: [],
+        tools: ['search_catalog'],
+      };
+    }
+    if (suggestions.length) {
+      return {
+        action: 'clarification',
+        message: `Maksudnya ${suggestions.join(' atau ')}? Tulis nama menu yang kamu pilih dan jumlahnya.`,
+        options: [],
+        tools: ['search_catalog'],
+      };
+    }
+  }
+  const edit = currentOrder && quantityEdit(latest);
   let quantityChange;
   if (edit) {
     const candidates = edit.target
@@ -185,7 +206,7 @@ export async function understandOrder(provider, { messages, currentOrder }) {
     },
   };
   const prompt = JSON.stringify({
-    latest_order_request: latestOrderRequest(messages),
+    latest_order_request: request,
     messages: messages.map(({ sender_type, body }) => ({ sender_type, body })),
     current_items: currentOrder?.items.map(
       ({ order_item_id, product_id, product_name, quantity, customization }) =>
