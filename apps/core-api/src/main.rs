@@ -1,11 +1,19 @@
+mod auth;
 mod config;
+mod credentials;
 mod database;
 mod dto;
 mod errors;
 mod handlers;
+mod idempotency;
 mod openapi;
 mod routes;
 mod state;
+
+#[cfg(test)]
+mod tests;
+
+use std::sync::Arc;
 
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
@@ -28,6 +36,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     tracing::info!("Starting SETARA Core API");
 
+    if config.auth.dev_enabled {
+        tracing::warn!(
+            "APP_ENV=development: dev:* tokens are accepted. Never use this mode on a public server"
+        );
+    }
+
     // Connect to PostgreSQL.
     let db_pool = database::connect(&config).await?;
 
@@ -39,7 +53,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tracing::info!("Database migrations applied successfully");
 
     // Initialize shared application state.
-    let app_state = AppState { db: db_pool };
+    let app_state = AppState {
+        db: db_pool,
+        auth: Arc::new(config.auth),
+    };
 
     // Initialize application routes and middleware.
     let app = routes::create_router(app_state, &config.cors_allowed_origin)?;

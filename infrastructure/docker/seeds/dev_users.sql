@@ -16,5 +16,11 @@ VALUES
     'dev:barista',
     'SETARA Development Barista',
     'barista'
+),
+(
+    '20000000-0000-4000-8000-000000000003',
+    'dev:agent',
+    'SETARA Development AI Agent',
+    'ai_agent'
 )
 ON CONFLICT (id) DO NOTHING;
